@@ -47,7 +47,7 @@ RELEASE_PERFORMANCE_PROFILES = (
 )
 EXPECTED_LLVM_TOOLS = ("clang-tblgen", "llvm-mc", "llvm-mca")
 SUPPORTED_PYTHON_IMPLEMENTATION = "CPython"
-SUPPORTED_PYTHON_MINOR = (3, 14)
+MIN_PYTHON_VERSION = (3, 14)
 
 
 @dataclass(frozen=True, order=True, slots=True)
@@ -989,11 +989,11 @@ def current_build_runtime_identity() -> BuildRuntimeIdentity:
 def require_supported_build_runtime(
     identity: BuildRuntimeIdentity | None = None,
 ) -> BuildRuntimeIdentity:
-    """Validate that the observed runtime is a supported CPython 3.14 build.
+    """Validate that the observed runtime is a supported CPython >=3.14 build.
 
-    Exact patch versions of CPython, SQLite, zlib, and locked Python packages
-    are recorded in ``build-manifest.json`` without forcing hardcoded source
-    edits on every patch update.
+    Exact versions of CPython, SQLite, zlib, and locked Python packages are
+    recorded in ``build-manifest.json`` without forcing hardcoded source edits
+    on Python or runtime updates.
     """
 
     actual = identity or current_build_runtime_identity()
@@ -1004,11 +1004,11 @@ def require_supported_build_runtime(
             f"(expected {SUPPORTED_PYTHON_IMPLEMENTATION!r})"
         )
     major_minor = _parse_python_major_minor(actual.python_version)
-    if major_minor != SUPPORTED_PYTHON_MINOR:
-        expected_minor = ".".join(str(part) for part in SUPPORTED_PYTHON_MINOR)
+    if major_minor is None or major_minor < MIN_PYTHON_VERSION:
+        expected_min = ".".join(str(part) for part in MIN_PYTHON_VERSION)
         issues.append(
             f"python_version={actual.python_version!r} "
-            f"(expected {expected_minor}.x)"
+            f"(expected >={expected_min})"
         )
     if issues:
         raise RuntimeError("unsupported build runtime: " + "; ".join(issues))

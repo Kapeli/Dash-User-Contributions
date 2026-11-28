@@ -97,7 +97,7 @@ SME2, the page states that reason and publishes no invented value.
 
 Requirements:
 
-- CPython 3.14.x, as selected by `.python-version`;
+- CPython >= 3.14, as selected by `.python-version`;
 - [uv](https://docs.astral.sh/uv/) with the committed `generator/uv.lock`;
 - `clang-tblgen`, `llvm-mca`, and `llvm-mc` matching the LLVM version pinned in
   `generator/src/arm_acle_docset/pins.json`; and
@@ -106,7 +106,7 @@ Requirements:
 
 Release builds record the observed CPython, SQLite, zlib, and locked Python
 package versions in `Contents/Resources/build-manifest.json` while allowing any
-CPython 3.14.x runtime with the locked `uv.lock` dependencies.
+CPython >= 3.14 runtime with the locked `uv.lock` dependencies.
 
 From `docsets/Arm_C_Language_Extensions`, install the locked environment and
 run the explicit fetch, conversion, and verification stages:
