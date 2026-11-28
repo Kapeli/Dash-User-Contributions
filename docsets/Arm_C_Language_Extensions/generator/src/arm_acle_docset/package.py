@@ -21,14 +21,20 @@ from importlib.metadata import version as distribution_version
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, cast
 
+from .pins import (
+    DOCSET_VERSION,
+    LLVM_COMMIT as LLVM_RELEASE_COMMIT,
+    LLVM_TAG as LLVM_RELEASE_TAG,
+    LLVM_VERSION as LLVM_RELEASE_VERSION,
+)
+
 DOCSET_DISPLAY_NAME = "Arm C Language Extensions"
 DOCSET_BUNDLE_NAME = "Arm_C_Language_Extensions.docset"
 ARCHIVE_NAME = "Arm_C_Language_Extensions.tgz"
-DOCSET_VERSION = "74fa229b09d1"
 BUNDLE_IDENTIFIER = "io.github.joeyteng.arm-acle"
 PLATFORM_FAMILY = "acle"
 BUILD_MANIFEST_NAME = "build-manifest.json"
-BUILD_MANIFEST_SCHEMA_VERSION = 2
+BUILD_MANIFEST_SCHEMA_VERSION = 3
 SQLITE_CANONICAL_WRITER_VERSION = 0
 CONTRIBUTION_ROOT = Path(__file__).resolve().parents[3]
 RELEASE_PERFORMANCE_PROFILES = (
@@ -40,24 +46,8 @@ RELEASE_PERFORMANCE_PROFILES = (
     "cortex-m85",
 )
 EXPECTED_LLVM_TOOLS = ("clang-tblgen", "llvm-mc", "llvm-mca")
-LLVM_RELEASE_VERSION = "23.1.6"
-LLVM_RELEASE_TAG = "llvmorg-23.1.6"
-LLVM_RELEASE_COMMIT = "5b10d2d74929eae78912771222c9855af97496f4"
-PINNED_PYTHON_IMPLEMENTATION = "CPython"
-PINNED_PYTHON_VERSION = "3.14.10"
-PINNED_SQLITE_VERSION = "3.53.1"
-PINNED_SQLITE_SOURCE_ID = (
-    "2026-05-05 10:34:17 "
-    "c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9"
-)
-PINNED_SQLITE_COMPILE_OPTIONS_SHA256 = (
-    "7d5f645a6cd79486cffb95993c000725e8f4150ea2985531a7abf1ef15638723"
-)
-PINNED_ZLIB_RUNTIME_VERSION = "1.2.12"
-PINNED_JINJA2_VERSION = "3.1.6"
-PINNED_MARKUPSAFE_VERSION = "3.0.4"
-PINNED_MARKDOWN_IT_PY_VERSION = "3.0.0"
-PINNED_MDURL_VERSION = "0.1.2"
+SUPPORTED_PYTHON_IMPLEMENTATION = "CPython"
+SUPPORTED_PYTHON_MINOR = (3, 14)
 
 
 @dataclass(frozen=True, order=True, slots=True)
@@ -239,7 +229,7 @@ class BuildManifest:
             raise ValueError(
                 "build-input digest does not match the current generator inputs"
             )
-        require_pinned_build_runtime(self.build_runtime)
+        require_supported_build_runtime(self.build_runtime)
         if self.performance_profile_scope not in (
             "full_release",
             "development_subset",
@@ -432,7 +422,7 @@ def package_docset(
 ) -> PackageResult:
     """Build a Dash docset and an optional reproducible ``.tgz`` archive."""
 
-    require_pinned_build_runtime()
+    require_supported_build_runtime()
     if build_manifest.is_full_release and not archive:
         raise ValueError("full release builds must use archive=True")
     if archive and not build_manifest.is_full_release:
@@ -522,7 +512,7 @@ def verify_docset(
 ) -> None:
     """Validate the bundle, release manifest, index, and exact archive contents."""
 
-    require_pinned_build_runtime()
+    current_runtime = require_supported_build_runtime()
     docset = Path(docset_path)
     if docset.name != DOCSET_BUNDLE_NAME or not docset.is_dir():
         raise ValueError(f"not the expected docset bundle: {docset}")
@@ -595,7 +585,15 @@ def verify_docset(
                 f"missing expected archive: {docset.parent / ARCHIVE_NAME}"
             )
     else:
-        _verify_archive(docset, Path(archive_path), bundle_inventory)
+        _verify_archive(
+            docset,
+            Path(archive_path),
+            bundle_inventory,
+            check_canonical_gzip=(
+                current_runtime.zlib_runtime_version
+                == build_manifest.build_runtime.zlib_runtime_version
+            ),
+        )
 
 
 def _write_info_plist(path: Path) -> None:
@@ -779,6 +777,8 @@ def _verify_archive(
     docset: Path,
     archive_path: Path,
     expected_inventory: Mapping[str, _BundleMember],
+    *,
+    check_canonical_gzip: bool = True,
 ) -> None:
     if (
         archive_path.name != ARCHIVE_NAME
@@ -890,13 +890,14 @@ def _verify_archive(
         message = " ".join(str(error).splitlines()) or error.__class__.__name__
         raise ValueError(f"cannot read docset archive: {message}") from error
 
-    with tempfile.TemporaryDirectory(
-        prefix=".arm-acle-verify-", dir=archive_path.parent
-    ) as temporary_directory:
-        canonical_archive = Path(temporary_directory) / ARCHIVE_NAME
-        _write_deterministic_tgz(docset, canonical_archive)
-        if _sha256_path(canonical_archive) != _sha256_path(archive_path):
-            raise ValueError("docset archive is not the canonical bundle archive")
+    if check_canonical_gzip:
+        with tempfile.TemporaryDirectory(
+            prefix=".arm-acle-verify-", dir=archive_path.parent
+        ) as temporary_directory:
+            canonical_archive = Path(temporary_directory) / ARCHIVE_NAME
+            _write_deterministic_tgz(docset, canonical_archive)
+            if _sha256_path(canonical_archive) != _sha256_path(archive_path):
+                raise ValueError("docset archive is not the canonical bundle archive")
 
 
 def _bundle_inventory(docset: Path) -> dict[str, _BundleMember]:
@@ -942,21 +943,14 @@ def _summarize_names(names: Sequence[str]) -> str:
     return preview
 
 
-def pinned_build_runtime_identity() -> BuildRuntimeIdentity:
-    """Return the only runtime identity accepted for release generation."""
-
-    return BuildRuntimeIdentity(
-        python_implementation=PINNED_PYTHON_IMPLEMENTATION,
-        python_version=PINNED_PYTHON_VERSION,
-        sqlite_version=PINNED_SQLITE_VERSION,
-        sqlite_source_id=PINNED_SQLITE_SOURCE_ID,
-        sqlite_compile_options_sha256=PINNED_SQLITE_COMPILE_OPTIONS_SHA256,
-        zlib_runtime_version=PINNED_ZLIB_RUNTIME_VERSION,
-        jinja2_version=PINNED_JINJA2_VERSION,
-        markupsafe_version=PINNED_MARKUPSAFE_VERSION,
-        markdown_it_py_version=PINNED_MARKDOWN_IT_PY_VERSION,
-        mdurl_version=PINNED_MDURL_VERSION,
-    )
+def _parse_python_major_minor(version: str) -> tuple[int, int] | None:
+    parts = version.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
 
 
 def current_build_runtime_identity() -> BuildRuntimeIdentity:
@@ -980,7 +974,7 @@ def current_build_runtime_identity() -> BuildRuntimeIdentity:
             "mdurl_version": distribution_version("mdurl"),
         }
     except PackageNotFoundError as error:
-        raise RuntimeError(f"missing pinned build dependency: {error.name}") from error
+        raise RuntimeError(f"missing required build dependency: {error.name}") from error
     return BuildRuntimeIdentity(
         python_implementation=platform.python_implementation(),
         python_version=platform.python_version(),
@@ -992,22 +986,36 @@ def current_build_runtime_identity() -> BuildRuntimeIdentity:
     )
 
 
-def require_pinned_build_runtime(
+def require_supported_build_runtime(
     identity: BuildRuntimeIdentity | None = None,
 ) -> BuildRuntimeIdentity:
-    """Fail closed unless every byte-affecting runtime component is pinned."""
+    """Validate that the observed runtime is a supported CPython 3.14 build.
+
+    Exact patch versions of CPython, SQLite, zlib, and locked Python packages
+    are recorded in ``build-manifest.json`` without forcing hardcoded source
+    edits on every patch update.
+    """
 
     actual = identity or current_build_runtime_identity()
-    expected = pinned_build_runtime_identity()
-    if actual != expected:
-        differences = [
-            f"{field_name}={getattr(actual, field_name)!r} "
-            f"(expected {getattr(expected, field_name)!r})"
-            for field_name in expected.__dataclass_fields__
-            if getattr(actual, field_name) != getattr(expected, field_name)
-        ]
-        raise RuntimeError("unpinned build runtime: " + "; ".join(differences))
+    issues: list[str] = []
+    if actual.python_implementation != SUPPORTED_PYTHON_IMPLEMENTATION:
+        issues.append(
+            f"python_implementation={actual.python_implementation!r} "
+            f"(expected {SUPPORTED_PYTHON_IMPLEMENTATION!r})"
+        )
+    major_minor = _parse_python_major_minor(actual.python_version)
+    if major_minor != SUPPORTED_PYTHON_MINOR:
+        expected_minor = ".".join(str(part) for part in SUPPORTED_PYTHON_MINOR)
+        issues.append(
+            f"python_version={actual.python_version!r} "
+            f"(expected {expected_minor}.x)"
+        )
+    if issues:
+        raise RuntimeError("unsupported build runtime: " + "; ".join(issues))
     return actual
+
+
+require_pinned_build_runtime = require_supported_build_runtime
 
 
 def build_inputs_sha256(root: Path | None = None) -> str:
@@ -1042,7 +1050,7 @@ def _enumerate_build_inputs(root: Path) -> tuple[tuple[str, Path], ...]:
         _add_build_input(selected, root, path, required=True)
 
     groups = (
-        ("generator/src", lambda relative: relative.endswith(".py")),
+        ("generator/src", lambda relative: relative.endswith((".py", ".json"))),
         ("generator/templates", lambda _relative: True),
         ("LICENSES", lambda _relative: True),
     )

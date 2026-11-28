@@ -15,7 +15,8 @@ contract; performance data must therefore remain microarchitecture-specific.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -28,22 +29,25 @@ from arm_acle_docset.model import (
     ProvenanceKind,
     SourceRef,
 )
+from arm_acle_docset.pins import (
+    ACLE_REVISION,
+    ARM_FEATURE_REGISTRY_DOCUMENT_ID,
+    ARM_FEATURE_REGISTRY_LICENSE,
+    ARM_FEATURE_REGISTRY_TITLE,
+    ARM_FEATURE_REGISTRY_URL,
+    ARM_FEATURE_REGISTRY_VERSION,
+    GCC_MANUAL_MINOR,
+    GCC_MANUAL_VERSION,
+    LLVM_COMMIT,
+    LLVM_TAG,
+    LLVM_VERSION,
+)
 
 from .acle_markdown import ACLE_MARKDOWN_LICENSE
 
 
 SCHEMA_VERSION = 1
-ACLE_REVISION = "74fa229b09d1c5af533a88e387e470c26494953f"
-LLVM_TAG = "llvmorg-23.1.6"
-LLVM_REVISION = "5b10d2d74929eae78912771222c9855af97496f4"
-GCC_MANUAL_VERSION = "16.2.0"
-ARM_FEATURE_REGISTRY_DOCUMENT_ID = "109697_2026_09_en"
-ARM_FEATURE_REGISTRY_TITLE = "Feature names in A-profile architecture"
-ARM_FEATURE_REGISTRY_VERSION = "1.0 (2026_09)"
-ARM_FEATURE_REGISTRY_LICENSE = "LicenseRef-Arm-Proprietary-Notice"
-ARM_FEATURE_REGISTRY_URL = (
-    "https://documentation-service.arm.com/static/6abbe6886db85c5e66147fe9?token="
-)
+LLVM_REVISION = LLVM_COMMIT
 
 
 class FeatureFlagManifestError(ValueError):
@@ -207,19 +211,19 @@ class FeatureFlagMapping:
                 )
             if any(source.repository == "Arm documentation" for source in sources):
                 compiler_scope = (
-                    "retain Clang-only examples where GCC 16.2 does not document "
+                    f"retain Clang-only examples where GCC {GCC_MANUAL_MINOR} does not document "
                     "the exact modifier"
                     if self.status is ResolutionStatus.PARTIAL
                     or context.status is ResolutionStatus.PARTIAL
-                    else "validate GCC spellings against the GCC 16.2 manual"
+                    else f"validate GCC spellings against the GCC {GCC_MANUAL_MINOR} manual"
                 )
                 provenance = Provenance(
                     kind=ProvenanceKind.MANUAL_OVERRIDE,
                     sources=sources,
                     rule=(
-                        "Use Arm feature registry 109697_2026_09_en for the "
+                        f"Use Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} for the "
                         "minimum architecture and ISA dependencies, the pinned "
-                        "ACLE revision for the macro, and pinned LLVM 23.1.6 "
+                        f"ACLE revision for the macro, and pinned LLVM {LLVM_VERSION} "
                         f"for Clang feature spellings; {compiler_scope}."
                     ),
                 )
@@ -589,7 +593,7 @@ def _source(
     start_line: int | None = None,
     end_line: int | None = None,
     anchor: str | None = None,
-    page: int | None = None,
+    architecture_features: Sequence[str] = (),
 ) -> dict[str, Any]:
     if kind == "acle":
         base = f"https://github.com/ARM-software/acle/blob/{ACLE_REVISION}/{path}"
@@ -650,15 +654,19 @@ def _source(
             ),
         }
     if kind == "arm-feature-registry":
-        if page is None:
-            raise AssertionError("Arm feature registry source needs a page")
+        feature_label = ", ".join(architecture_features)
+        location = (
+            f"{ARM_FEATURE_REGISTRY_TITLE} ({feature_label})"
+            if feature_label
+            else ARM_FEATURE_REGISTRY_TITLE
+        )
         return {
             "id": f"{key}:arm-feature-registry",
             "repository": "Arm documentation",
             "commit": ARM_FEATURE_REGISTRY_DOCUMENT_ID,
-            "path": f"{ARM_FEATURE_REGISTRY_TITLE}#page={page}",
+            "path": location,
             "license_id": ARM_FEATURE_REGISTRY_LICENSE,
-            "url": f"{ARM_FEATURE_REGISTRY_URL}#page={page}",
+            "url": ARM_FEATURE_REGISTRY_URL,
         }
     raise AssertionError(f"unsupported source kind: {kind}")
 
@@ -675,7 +683,7 @@ def _flags(
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for compiler, version, source_id in (
-        ("Clang", "23.1.6", source_ids[0]),
+        ("Clang", LLVM_VERSION, source_ids[0]),
         ("GCC", GCC_MANUAL_VERSION, source_ids[1]),
     ):
         common_notes = [
@@ -731,7 +739,7 @@ def _clang_flags(
     return [
         {
             "compiler": "Clang",
-            "version": "23.1.6",
+            "version": LLVM_VERSION,
             "base_march": base_march,
             "flags": [march],
             "default_enabled": default_enabled,
@@ -740,7 +748,7 @@ def _clang_flags(
         },
         {
             "compiler": "Clang",
-            "version": "23.1.6",
+            "version": LLVM_VERSION,
             "base_march": None,
             "flags": [mcpu],
             "default_enabled": None,
@@ -797,59 +805,52 @@ def _feature(
     architecture_features: Sequence[str],
     extension_names: Sequence[str],
     implies: Sequence[str],
-    acle_lines: tuple[int, int],
     acle_anchor: str,
-    llvm_aarch64_lines: tuple[int, int] | None,
-    llvm_aarch32_lines: tuple[int, int] | None,
     contexts: Sequence[dict[str, Any]],
+    include_llvm_aarch64: bool = False,
+    include_llvm_aarch32: bool = False,
     notes: Sequence[str] = (),
     macro_gates: Sequence[Mapping[str, Any]] | None = None,
     status: ResolutionStatus = ResolutionStatus.RESOLVED,
     include_gcc_aarch64: bool = True,
-    arm_registry_page: int | None = None,
+    cite_arm_registry: bool = False,
 ) -> dict[str, Any]:
     sources = [
         _source(
             key,
             "acle",
             path="main/acle.md",
-            start_line=acle_lines[0],
-            end_line=acle_lines[1],
             anchor=acle_anchor,
         )
     ]
-    if llvm_aarch64_lines is not None:
+    if include_llvm_aarch64:
         sources.append(
             _source(
                 key,
                 "llvm-aarch64",
                 path="llvm/lib/Target/AArch64/AArch64Features.td",
-                start_line=llvm_aarch64_lines[0],
-                end_line=llvm_aarch64_lines[1],
             )
         )
         if include_gcc_aarch64:
             sources.append(_source(key, "gcc-aarch64", path="gcc/AArch64-Options.html"))
-    if llvm_aarch32_lines is not None:
+    if include_llvm_aarch32:
         sources.extend(
             (
                 _source(
                     key,
                     "llvm-aarch32",
                     path="llvm/include/llvm/TargetParser/ARMTargetParser.def",
-                    start_line=llvm_aarch32_lines[0],
-                    end_line=llvm_aarch32_lines[1],
                 ),
                 _source(key, "gcc-aarch32", path="gcc/ARM-Options.html"),
             )
         )
-    if arm_registry_page is not None:
+    if cite_arm_registry:
         sources.append(
             _source(
                 key,
                 "arm-feature-registry",
                 path=ARM_FEATURE_REGISTRY_TITLE,
-                page=arm_registry_page,
+                architecture_features=architecture_features,
             )
         )
     return {
@@ -1027,9 +1028,7 @@ def _unresolved_bf16_scalar_feature() -> dict[str, Any]:
         "bf16_scalar_unresolved",
         "acle",
         path="main/acle.md",
-        start_line=6745,
-        end_line=6749,
-        anchor="availability",
+        anchor="availability-of-16-bit-brain-floating-point-arithmetic-intrinsics",
     )
     return {
         "key": "bf16_scalar_unresolved",
@@ -1073,7 +1072,7 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
     """Mappings for exact late-model target tokens used by LLVM ACLE headers."""
 
     gcc_gap_note = (
-        "GCC 16.2 does not document this exact modifier; do not substitute a "
+        f"GCC {GCC_MANUAL_MINOR} does not document this exact modifier; do not substitute a "
         "baseline SVE, SVE2, or SME feature for it."
     )
     return (
@@ -1084,10 +1083,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_FAMINMAX",),
             extension_names=("faminmax",),
             implies=(),
-            acle_lines=(2286, 2288),
             acle_anchor="floating-point-absolute-minimum-and-maximum-extension",
-            llvm_aarch64_lines=(478, 479),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "faminmax",
@@ -1106,10 +1103,10 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_FAMINMAX as optional from Armv9.2, mandatory with FEAT_FP from Armv9.5, and requiring one of FEAT_AdvSIMD, FEAT_SVE2, or FEAT_SME2.",
-                "Pinned LLVM 23.1.6 and GCC 16.2 expose the +faminmax modifier; Armv9.5-A enables it by default, but the minimum Armv9.2-A example selects it explicitly.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_FAMINMAX as optional from Armv9.2, mandatory with FEAT_FP from Armv9.5, and requiring one of FEAT_AdvSIMD, FEAT_SVE2, or FEAT_SME2.",
+                f"Pinned LLVM {LLVM_VERSION} and GCC {GCC_MANUAL_MINOR} expose the +faminmax modifier; Armv9.5-A enables it by default, but the minimum Armv9.2-A example selects it explicitly.",
             ),
-            arm_registry_page=142,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sve_f64mm",
@@ -1118,10 +1115,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_F64MM",),
             extension_names=("f64mm",),
             implies=("sve",),
-            acle_lines=(2503, 2508),
             acle_anchor="multiplication-of-64-bit-floating-point-matrices",
-            llvm_aarch64_lines=(169, 171),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sve_f64mm",
@@ -1137,9 +1132,9 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_F64MM as optional from Armv8.2 with FEAT_SVE required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_F64MM as optional from Armv8.2 with FEAT_SVE required.",
             ),
-            arm_registry_page=45,
+            cite_arm_registry=True,
         ),
         _feature(
             key="ssve_bitperm",
@@ -1148,10 +1143,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SSVE_BitPerm",),
             extension_names=("ssve-bitperm",),
             implies=("sme2p1",),
-            acle_lines=(2504, 2505),
             acle_anchor="bit-permute-extension",
-            llvm_aarch64_lines=(573, 574),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_clang_context(
                     "ssve_bitperm",
@@ -1170,11 +1163,11 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             ),
             notes=(
                 gcc_gap_note,
-                "Arm feature registry 109697_2026_09_en records FEAT_SSVE_BitPerm as optional from Armv9.4 and requires FEAT_SME2p1; FEAT_SVE_BitPerm follows only when FEAT_SVE2 is also present.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SSVE_BitPerm as optional from Armv9.4 and requires FEAT_SME2p1; FEAT_SVE_BitPerm follows only when FEAT_SVE2 is also present.",
             ),
             status=ResolutionStatus.PARTIAL,
             include_gcc_aarch64=False,
-            arm_registry_page=163,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sve_bitperm",
@@ -1183,10 +1176,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SVE_BitPerm",),
             extension_names=("sve-bitperm",),
             implies=("sve2",),
-            acle_lines=(2497, 2502),
             acle_anchor="bit-permute-extension",
-            llvm_aarch64_lines=(385, 389),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sve_bitperm",
@@ -1203,9 +1194,9 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             ),
             notes=(
                 "The LLVM TableGen guard uses the exact token sve-bitperm; compiler examples use the complete sve2-bitperm alias.",
-                "Arm feature registry 109697_2026_09_en records FEAT_SVE_BitPerm as optional from Armv9.0 with FEAT_SVE2 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SVE_BitPerm as optional from Armv9.0 with FEAT_SVE2 required.",
             ),
-            arm_registry_page=120,
+            cite_arm_registry=True,
         ),
         _feature(
             key="lut",
@@ -1214,10 +1205,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_LUT",),
             extension_names=("lut",),
             implies=(),
-            acle_lines=(2297, 2301),
             acle_anchor="lookup-table-extensions",
-            llvm_aarch64_lines=(481, 482),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "lut",
@@ -1234,10 +1223,10 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_LUT as optional from Armv9.2 and requires one of FEAT_AdvSIMD, FEAT_SVE2, or FEAT_SME2.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_LUT as optional from Armv9.2 and requires one of FEAT_AdvSIMD, FEAT_SVE2, or FEAT_SME2.",
                 "Pinned Clang models +lut as implying Advanced SIMD; that compiler implication is distinct from the ISA's three-way requirement.",
             ),
-            arm_registry_page=147,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sve_aes2",
@@ -1246,10 +1235,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SVE_AES2",),
             extension_names=("sve-aes2",),
             implies=("sve_pmull128",),
-            acle_lines=(2218, 2228),
             acle_anchor="aes-extension",
-            llvm_aarch64_lines=(552, 553),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_clang_context(
                     "sve_aes2",
@@ -1270,11 +1257,11 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             notes=(
                 gcc_gap_note,
                 "Streaming declarations additionally require the distinct ssve-aes target feature; do not collapse it into sve-aes2.",
-                "Arm feature registry 109697_2026_09_en records FEAT_SVE_AES2 as optional from Armv9.5 and requires FEAT_SVE_PMULL128 plus either FEAT_SVE2p1 or FEAT_SSVE_AES.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SVE_AES2 as optional from Armv9.5 and requires FEAT_SVE_PMULL128 plus either FEAT_SVE2p1 or FEAT_SSVE_AES.",
             ),
             status=ResolutionStatus.PARTIAL,
             include_gcc_aarch64=False,
-            arm_registry_page=165,
+            cite_arm_registry=True,
         ),
         _feature(
             key="ssve_aes",
@@ -1283,10 +1270,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SSVE_AES",),
             extension_names=("ssve-aes",),
             implies=("sme2p1",),
-            acle_lines=(2222, 2226),
             acle_anchor="aes-extension",
-            llvm_aarch64_lines=(546, 547),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_clang_context(
                     "ssve_aes",
@@ -1307,11 +1292,11 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             notes=(
                 gcc_gap_note,
                 "This streaming feature is distinct from __ARM_FEATURE_SVE2_AES and __ARM_FEATURE_SVE_AES2.",
-                "Arm feature registry 109697_2026_09_en records FEAT_SSVE_AES as optional from Armv9.5 with FEAT_SME2p1 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SSVE_AES as optional from Armv9.5 with FEAT_SME2p1 required.",
             ),
             status=ResolutionStatus.PARTIAL,
             include_gcc_aarch64=False,
-            arm_registry_page=163,
+            cite_arm_registry=True,
         ),
         _feature(
             key="fp8fma",
@@ -1320,10 +1305,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_FP8FMA",),
             extension_names=("fp8fma",),
             implies=("fp8",),
-            acle_lines=(2312, 2314),
             acle_anchor="modal-8-bit-floating-point-extensions",
-            llvm_aarch64_lines=(487, 488),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "fp8fma",
@@ -1335,17 +1318,17 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
                     note=(
                         "The Arm ISA requires FEAT_FP8 and either Advanced SIMD "
                         "or SVE2. The examples also enable the FP8 dependencies "
-                        "that Clang 23.1.6 can express; +fp8fma supplies +fp8 in "
+                        f"that Clang {LLVM_VERSION} can express; +fp8fma supplies +fp8 in "
                         "the pinned compiler model."
                     ),
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_FP8FMA as optional from Armv9.2 and requires FEAT_FP8 plus either FEAT_AdvSIMD or FEAT_SVE2.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_FP8FMA as optional from Armv9.2 and requires FEAT_FP8 plus either FEAT_AdvSIMD or FEAT_SVE2.",
                 "FEAT_FP8 in turn requires FEAT_FPMR, FEAT_FAMINMAX, FEAT_LUT, FEAT_BF16, and one of FEAT_AdvSIMD, FEAT_SVE2, or FEAT_SME2.",
-                "Clang 23.1.6 has no +fpmr modifier; the official ISA dependency is retained without inventing a compiler flag.",
+                f"Clang {LLVM_VERSION} has no +fpmr modifier; the official ISA dependency is retained without inventing a compiler flag.",
             ),
-            arm_registry_page=145,
+            cite_arm_registry=True,
         ),
         _feature(
             key="ssve_fp8fma",
@@ -1354,10 +1337,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SSVE_FP8FMA",),
             extension_names=("ssve-fp8fma",),
             implies=("sme2", "fp8"),
-            acle_lines=(2334, 2337),
             acle_anchor="modal-8-bit-floating-point-extensions",
-            llvm_aarch64_lines=(490, 491),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "ssve_fp8fma",
@@ -1369,16 +1350,16 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
                     note=(
                         "The Arm ISA requires FEAT_SME2 and FEAT_FP8. The "
                         "examples name both and enable every additional FP8 "
-                        "dependency that Clang 23.1.6 can express."
+                        f"dependency that Clang {LLVM_VERSION} can express."
                     ),
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SSVE_FP8FMA as optional from Armv9.2 with FEAT_FP8 and FEAT_SME2 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SSVE_FP8FMA as optional from Armv9.2 with FEAT_FP8 and FEAT_SME2 required.",
                 "FEAT_FP8 in turn requires FEAT_FPMR, FEAT_FAMINMAX, FEAT_LUT, FEAT_BF16, and one of FEAT_AdvSIMD, FEAT_SVE2, or FEAT_SME2.",
-                "Clang 23.1.6 has no +fpmr modifier; the official ISA dependency is retained without inventing a compiler flag.",
+                f"Clang {LLVM_VERSION} has no +fpmr modifier; the official ISA dependency is retained without inventing a compiler flag.",
             ),
-            arm_registry_page=153,
+            cite_arm_registry=True,
         ),
         _feature(
             key="fp8",
@@ -1387,10 +1368,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_FP8",),
             extension_names=("fp8",),
             implies=("fpmr", "faminmax", "lut", "bf16"),
-            acle_lines=(2307, 2310),
             acle_anchor="modal-8-bit-floating-point-extensions",
-            llvm_aarch64_lines=(484, 485),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "fp8",
@@ -1401,16 +1380,16 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
                     default_enabled=False,
                     note=(
                         "The examples enable every FEAT_FP8 dependency that "
-                        "Clang 23.1.6 can express. The AArch64 target provides "
+                        f"Clang {LLVM_VERSION} can express. The AArch64 target provides "
                         "the required Advanced SIMD alternative."
                     ),
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_FP8 as optional from Armv9.2 and requires FEAT_FPMR, FEAT_FAMINMAX, FEAT_LUT, FEAT_BF16, and one of FEAT_AdvSIMD, FEAT_SVE2, or FEAT_SME2.",
-                "Clang 23.1.6 models +fp8 as implying Advanced SIMD but has no +fpmr modifier; the official ISA dependency is retained without inventing a compiler flag.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_FP8 as optional from Armv9.2 and requires FEAT_FPMR, FEAT_FAMINMAX, FEAT_LUT, FEAT_BF16, and one of FEAT_AdvSIMD, FEAT_SVE2, or FEAT_SME2.",
+                f"Clang {LLVM_VERSION} models +fp8 as implying Advanced SIMD but has no +fpmr modifier; the official ISA dependency is retained without inventing a compiler flag.",
             ),
-            arm_registry_page=143,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sve_bfscale",
@@ -1419,10 +1398,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SVE_BFSCALE",),
             extension_names=("sve-bfscale",),
             implies=("sve_b16b16",),
-            acle_lines=(2165, 2173),
             acle_anchor="brain-16-bit-floating-point-vector-multiplication-support",
-            llvm_aarch64_lines=(555, 556),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sve_bfscale",
@@ -1439,10 +1416,10 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SVE_BFSCALE as optional from Armv9.2 with FEAT_SVE_B16B16 required; FEAT_SVE_B16B16 requires either FEAT_SVE2 or FEAT_SME2.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SVE_BFSCALE as optional from Armv9.2 with FEAT_SVE_B16B16 required; FEAT_SVE_B16B16 requires either FEAT_SVE2 or FEAT_SME2.",
                 "Pinned LLVM's version grouping and parser acceptance are compiler-model facts, not architecture-minimum evidence.",
             ),
-            arm_registry_page=165,
+            cite_arm_registry=True,
         ),
         _feature(
             key="ssve_fexpa",
@@ -1451,10 +1428,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SSVE_FEXPA",),
             extension_names=("ssve-fexpa",),
             implies=("sme2p1",),
-            acle_lines=(2509, 2511),
             acle_anchor="streaming-sve-fexpa-extension",
-            llvm_aarch64_lines=(582, 583),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_clang_context(
                     "ssve_fexpa",
@@ -1473,11 +1448,11 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             ),
             notes=(
                 gcc_gap_note,
-                "Arm feature registry 109697_2026_09_en records FEAT_SSVE_FEXPA as optional from Armv9.4 with FEAT_SME2p1 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SSVE_FEXPA as optional from Armv9.4 with FEAT_SME2p1 required.",
             ),
             status=ResolutionStatus.PARTIAL,
             include_gcc_aarch64=False,
-            arm_registry_page=164,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sme_f16f16",
@@ -1486,10 +1461,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SME_F16F16",),
             extension_names=("sme-f16f16",),
             implies=("sme2",),
-            acle_lines=(2104, 2112),
             acle_anchor="half-precision-floating-point-sme-intrinsics",
-            llvm_aarch64_lines=(447, 448),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sme_f16f16",
@@ -1506,9 +1479,9 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SME_F16F16 as optional from Armv9.2 with FEAT_SME2 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SME_F16F16 as optional from Armv9.2 with FEAT_SME2 required.",
             ),
-            arm_registry_page=136,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sve_f32mm",
@@ -1517,10 +1490,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_F32MM",),
             extension_names=("f32mm",),
             implies=("sve",),
-            acle_lines=(2483, 2488),
             acle_anchor="multiplication-of-32-bit-floating-point-matrices",
-            llvm_aarch64_lines=(165, 167),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sve_f32mm",
@@ -1536,9 +1507,9 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_F32MM as optional from Armv8.2 with FEAT_SVE required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_F32MM as optional from Armv8.2 with FEAT_SVE required.",
             ),
-            arm_registry_page=42,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sve_f16f32mm",
@@ -1547,10 +1518,8 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SVE_F16F32MM",),
             extension_names=("sve-f16f32mm",),
             implies=("sve2p1",),
-            acle_lines=(2462, 2466),
             acle_anchor="multiplication-of-16-bit-floating-point-matrices",
-            llvm_aarch64_lines=(558, 559),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_clang_context(
                     "sve_f16f32mm",
@@ -1573,11 +1542,11 @@ def _target_guard_feature_data() -> tuple[dict[str, Any], ...]:
             notes=(
                 gcc_gap_note,
                 "Do not alias this token to GCC's distinct +f16f32mm Advanced SIMD feature.",
-                "Arm feature registry 109697_2026_09_en records FEAT_SVE_F16F32MM as optional from Armv9.2 with FEAT_SVE2p1 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SVE_F16F32MM as optional from Armv9.2 with FEAT_SVE2p1 required.",
             ),
             status=ResolutionStatus.PARTIAL,
             include_gcc_aarch64=False,
-            arm_registry_page=166,
+            cite_arm_registry=True,
         ),
     )
 
@@ -1586,8 +1555,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
     """Exact ACLE-to-compiler mappings for late A-profile extensions."""
 
     gcc_gap_note = (
-        "GCC 16.2 does not document this exact modifier; the examples are "
-        "therefore scoped to Clang 23.1.6."
+        f"GCC {GCC_MANUAL_MINOR} does not document this exact modifier; the examples are "
+        f"therefore scoped to Clang {LLVM_VERSION}."
     )
     return (
         _feature(
@@ -1597,10 +1566,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SME_I16I64",),
             extension_names=("sme-i16i64",),
             implies=("sme",),
-            acle_lines=(2513, 2523),
             acle_anchor="16-bit-to-64-bit-integer-widening-outer-product-intrinsics",
-            llvm_aarch64_lines=(417, 418),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sme_i16i64",
@@ -1616,9 +1583,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SME_I16I64 as optional from Armv9.2 with FEAT_SME required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SME_I16I64 as optional from Armv9.2 with FEAT_SME required.",
             ),
-            arm_registry_page=126,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sme_f64f64",
@@ -1627,10 +1594,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SME_F64F64",),
             extension_names=("sme-f64f64",),
             implies=("sme",),
-            acle_lines=(2525, 2534),
             acle_anchor="double-precision-floating-point-outer-product-intrinsics",
-            llvm_aarch64_lines=(414, 415),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sme_f64f64",
@@ -1646,9 +1611,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SME_F64F64 as optional from Armv9.2 with FEAT_SME required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SME_F64F64 as optional from Armv9.2 with FEAT_SME required.",
             ),
-            arm_registry_page=126,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sme_lutv2",
@@ -1657,10 +1622,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SME_LUTv2",),
             extension_names=("sme-lutv2",),
             implies=("sme2",),
-            acle_lines=(2297, 2305),
             acle_anchor="lookup-table-extensions",
-            llvm_aarch64_lines=(505, 506),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sme_lutv2",
@@ -1676,9 +1639,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SME_LUTv2 as optional from Armv9.2 with FEAT_SME2 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SME_LUTv2 as optional from Armv9.2 with FEAT_SME2 required.",
             ),
-            arm_registry_page=150,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sme_mop4",
@@ -1687,10 +1650,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SME_MOP4",),
             extension_names=("sme-mop4",),
             implies=("sme2p1",),
-            acle_lines=(2548, 2557),
             acle_anchor="quarter-tile-outer-product-intrinsics",
-            llvm_aarch64_lines=(576, 577),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_clang_context(
                     "sme_mop4",
@@ -1708,11 +1669,11 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             ),
             notes=(
                 gcc_gap_note,
-                "Arm feature registry 109697_2026_09_en records FEAT_SME_MOP4 as optional from Armv9.4 with FEAT_SME2p1 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SME_MOP4 as optional from Armv9.4 with FEAT_SME2p1 required.",
             ),
             status=ResolutionStatus.PARTIAL,
             include_gcc_aarch64=False,
-            arm_registry_page=161,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sme_tmop",
@@ -1721,10 +1682,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SME_TMOP",),
             extension_names=("sme-tmop",),
             implies=("sme2p1",),
-            acle_lines=(2536, 2546),
             acle_anchor="structured-sparsity-outer-product-intrinsics",
-            llvm_aarch64_lines=(579, 580),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_clang_context(
                     "sme_tmop",
@@ -1742,11 +1701,11 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             ),
             notes=(
                 gcc_gap_note,
-                "Arm feature registry 109697_2026_09_en records FEAT_SME_TMOP as optional from Armv9.4 with FEAT_SME2p1 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SME_TMOP as optional from Armv9.4 with FEAT_SME2p1 required.",
             ),
             status=ResolutionStatus.PARTIAL,
             include_gcc_aarch64=False,
-            arm_registry_page=161,
+            cite_arm_registry=True,
         ),
         _feature(
             key="fp8dot4",
@@ -1755,10 +1714,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_FP8DOT4",),
             extension_names=("fp8dot4",),
             implies=("fp8fma",),
-            acle_lines=(2312, 2323),
             acle_anchor="modal-8-bit-floating-point-extensions",
-            llvm_aarch64_lines=(493, 494),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "fp8dot4",
@@ -1775,9 +1732,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_FP8DOT4 as optional from Armv9.2 with FEAT_FP8FMA and either FEAT_AdvSIMD or FEAT_SVE2 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_FP8DOT4 as optional from Armv9.2 with FEAT_FP8FMA and either FEAT_AdvSIMD or FEAT_SVE2 required.",
             ),
-            arm_registry_page=145,
+            cite_arm_registry=True,
         ),
         _feature(
             key="fp8dot2",
@@ -1786,10 +1743,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_FP8DOT2",),
             extension_names=("fp8dot2",),
             implies=("fp8dot4",),
-            acle_lines=(2312, 2323),
             acle_anchor="modal-8-bit-floating-point-extensions",
-            llvm_aarch64_lines=(496, 497),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "fp8dot2",
@@ -1805,9 +1760,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_FP8DOT2 as optional from Armv9.2 with FEAT_FP8DOT4 and either FEAT_AdvSIMD or FEAT_SVE2 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_FP8DOT2 as optional from Armv9.2 with FEAT_FP8DOT4 and either FEAT_AdvSIMD or FEAT_SVE2 required.",
             ),
-            arm_registry_page=144,
+            cite_arm_registry=True,
         ),
         _feature(
             key="ssve_fp8dot4",
@@ -1816,10 +1771,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SSVE_FP8DOT4",),
             extension_names=("ssve-fp8dot4",),
             implies=("sme2", "ssve_fp8fma"),
-            acle_lines=(2312, 2323),
             acle_anchor="modal-8-bit-floating-point-extensions",
-            llvm_aarch64_lines=(499, 500),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "ssve_fp8dot4",
@@ -1835,9 +1788,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SSVE_FP8DOT4 as optional from Armv9.2 with FEAT_SSVE_FP8FMA required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SSVE_FP8DOT4 as optional from Armv9.2 with FEAT_SSVE_FP8FMA required.",
             ),
-            arm_registry_page=152,
+            cite_arm_registry=True,
         ),
         _feature(
             key="ssve_fp8dot2",
@@ -1846,10 +1799,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SSVE_FP8DOT2",),
             extension_names=("ssve-fp8dot2",),
             implies=("ssve_fp8dot4",),
-            acle_lines=(2312, 2323),
             acle_anchor="modal-8-bit-floating-point-extensions",
-            llvm_aarch64_lines=(502, 503),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "ssve_fp8dot2",
@@ -1865,9 +1816,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SSVE_FP8DOT2 as optional from Armv9.2.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SSVE_FP8DOT2 as optional from Armv9.2.",
             ),
-            arm_registry_page=152,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sme_f8f32",
@@ -1876,10 +1827,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SME_F8F32",),
             extension_names=("sme-f8f32",),
             implies=("sme2", "fp8"),
-            acle_lines=(2339, 2343),
             acle_anchor="modal-8-bit-floating-point-extensions",
-            llvm_aarch64_lines=(508, 509),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sme_f8f32",
@@ -1895,9 +1844,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SME_F8F32 as optional from Armv9.2 with FEAT_SME2 and FEAT_FP8 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SME_F8F32 as optional from Armv9.2 with FEAT_SME2 and FEAT_FP8 required.",
             ),
-            arm_registry_page=149,
+            cite_arm_registry=True,
         ),
         _feature(
             key="sme_f8f16",
@@ -1906,10 +1855,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SME_F8F16",),
             extension_names=("sme-f8f16",),
             implies=("sme_f8f32",),
-            acle_lines=(2344, 2348),
             acle_anchor="modal-8-bit-floating-point-extensions",
-            llvm_aarch64_lines=(511, 512),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sme_f8f16",
@@ -1925,9 +1872,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_SME_F8F16 as optional from Armv9.2 with FEAT_SME_F8F32 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SME_F8F16 as optional from Armv9.2 with FEAT_SME_F8F32 required.",
             ),
-            arm_registry_page=149,
+            cite_arm_registry=True,
         ),
         _feature(
             key="qrdmx",
@@ -1936,10 +1883,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_RDM",),
             extension_names=("rdma",),
             implies=("neon",),
-            acle_lines=(2398, 2402),
             acle_anchor="rounding-doubling-multiplies",
-            llvm_aarch64_lines=(111, 114),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "qrdmx",
@@ -1951,15 +1896,15 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                     note=(
                         "FEAT_RDM is optional from Armv8.0 and requires "
                         "Advanced SIMD. +rdma is the common GCC spelling and "
-                        "a Clang 23.1.6 accepted alias for LLVM's +rdm token."
+                        f"a Clang {LLVM_VERSION} accepted alias for LLVM's +rdm token."
                     ),
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_RDM as optional from Armv8.0 and selected by default with Advanced SIMD from Armv8.1.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_RDM as optional from Armv8.0 and selected by default with Advanced SIMD from Armv8.1.",
                 "Only the AArch64 compiler context is pinned; AArch32 remains explicitly unresolved.",
             ),
-            arm_registry_page=38,
+            cite_arm_registry=True,
         ),
         _feature(
             key="complex",
@@ -1968,10 +1913,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_FCMA",),
             extension_names=("fcma",),
             implies=("neon",),
-            acle_lines=(2423, 2433),
             acle_anchor="complex-number-intrinsics",
-            llvm_aarch64_lines=(193, 197),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "complex",
@@ -1988,10 +1931,10 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_FCMA as optional from Armv8.2 and selected by default with floating point from Armv8.3.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_FCMA as optional from Armv8.2 and selected by default with floating point from Armv8.3.",
                 "Only the AArch64 compiler context is pinned; AArch32 remains explicitly unresolved.",
             ),
-            arm_registry_page=55,
+            cite_arm_registry=True,
         ),
         _feature(
             key="frint",
@@ -2000,10 +1943,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_FRINTTS",),
             extension_names=(),
             implies=("fp", "neon"),
-            acle_lines=(2373, 2383),
             acle_anchor="armv85-a-floating-point-rounding-extension",
-            llvm_aarch64_lines=(248, 251),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 {
                     "target": "aarch64",
@@ -2013,13 +1954,13 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                     "compiler_flags": [
                         {
                             "compiler": "Clang",
-                            "version": "23.1.6",
+                            "version": LLVM_VERSION,
                             "base_march": "armv8.5-a",
                             "flags": ["-march=armv8.5-a+simd"],
                             "default_enabled": True,
                             "notes": [
                                 "Target: aarch64.",
-                                "Clang 23.1.6 has no accepted explicit FEAT_FRINTTS modifier; Armv8.5-A enables it with floating point.",
+                                f"Clang {LLVM_VERSION} has no accepted explicit FEAT_FRINTTS modifier; Armv8.5-A enables it with floating point.",
                             ],
                             "source_ids": ["frint:llvm-aarch64"],
                         },
@@ -2031,7 +1972,7 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                             "default_enabled": False,
                             "notes": [
                                 "Target: aarch64.",
-                                "GCC 16.2 documents +frintts as the explicit FEAT_FRINTTS modifier.",
+                                f"GCC {GCC_MANUAL_MINOR} documents +frintts as the explicit FEAT_FRINTTS modifier.",
                             ],
                             "source_ids": ["frint:gcc-aarch64"],
                         },
@@ -2047,10 +1988,10 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 },
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_FRINTTS as optional from Armv8.4 and mandatory with floating point from Armv8.5.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_FRINTTS as optional from Armv8.4 and mandatory with floating point from Armv8.5.",
                 "ACLE restricts __ARM_FEATURE_FRINT to AArch64.",
             ),
-            arm_registry_page=75,
+            cite_arm_registry=True,
         ),
         _feature(
             key="f16f32dot",
@@ -2059,10 +2000,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_F16F32DOT",),
             extension_names=("f16f32dot",),
             implies=("fp16fml", "neon"),
-            acle_lines=(2411, 2421),
             acle_anchor="half-precision-to-single-precision-dot-product-extension",
-            llvm_aarch64_lines=(619, 620),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "f16f32dot",
@@ -2078,9 +2017,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_F16F32DOT as optional from Armv9.4 with FEAT_FHM required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_F16F32DOT as optional from Armv9.4 with FEAT_FHM required.",
             ),
-            arm_registry_page=168,
+            cite_arm_registry=True,
         ),
         _feature(
             key="f16f32mm",
@@ -2089,10 +2028,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_F16F32MM",),
             extension_names=("f16f32mm",),
             implies=("f16f32dot",),
-            acle_lines=(2468, 2477),
             acle_anchor="multiplication-of-16-bit-floating-point-matrices-advsimd",
-            llvm_aarch64_lines=(622, 623),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "f16f32mm",
@@ -2108,9 +2045,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_F16F32MM as optional from Armv9.4 with FEAT_F16F32DOT required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_F16F32MM as optional from Armv9.4 with FEAT_F16F32DOT required.",
             ),
-            arm_registry_page=168,
+            cite_arm_registry=True,
         ),
         _feature(
             key="f16mm",
@@ -2119,10 +2056,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_F16MM",),
             extension_names=("f16mm",),
             implies=("fp16", "neon_or_sve2p2"),
-            acle_lines=(2478, 2481),
             acle_anchor="multiplication-of-16-bit-floating-point-matrices-advsimd",
-            llvm_aarch64_lines=(616, 617),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "f16mm",
@@ -2139,9 +2074,9 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
                 ),
             ),
             notes=(
-                "Arm feature registry 109697_2026_09_en records FEAT_F16MM as optional from Armv9.6 with FEAT_FP16 and either FEAT_AdvSIMD or FEAT_SVE2p2 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_F16MM as optional from Armv9.6 with FEAT_FP16 and either FEAT_AdvSIMD or FEAT_SVE2p2 required.",
             ),
-            arm_registry_page=169,
+            cite_arm_registry=True,
         ),
         _feature(
             key="f8f16mm",
@@ -2150,10 +2085,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_F8F16MM",),
             extension_names=("f8f16mm",),
             implies=("fp8dot2",),
-            acle_lines=(2448, 2461),
             acle_anchor="multiplication-of-modal-8-bit-floating-point-matrices",
-            llvm_aarch64_lines=(533, 534),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_clang_context(
                     "f8f16mm",
@@ -2171,11 +2104,11 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             ),
             notes=(
                 gcc_gap_note,
-                "Arm feature registry 109697_2026_09_en records FEAT_F8F16MM as optional from Armv9.2 with FEAT_FP8DOT2 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_F8F16MM as optional from Armv9.2 with FEAT_FP8DOT2 required.",
             ),
             status=ResolutionStatus.PARTIAL,
             include_gcc_aarch64=False,
-            arm_registry_page=154,
+            cite_arm_registry=True,
         ),
         _feature(
             key="f8f32mm",
@@ -2184,10 +2117,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_F8F32MM",),
             extension_names=("f8f32mm",),
             implies=("fp8dot4",),
-            acle_lines=(2448, 2461),
             acle_anchor="multiplication-of-modal-8-bit-floating-point-matrices",
-            llvm_aarch64_lines=(530, 531),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_clang_context(
                     "f8f32mm",
@@ -2205,11 +2136,11 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             ),
             notes=(
                 gcc_gap_note,
-                "Arm feature registry 109697_2026_09_en records FEAT_F8F32MM as optional from Armv9.2 with FEAT_FP8DOT4 required.",
+                f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_F8F32MM as optional from Armv9.2 with FEAT_FP8DOT4 required.",
             ),
             status=ResolutionStatus.PARTIAL,
             include_gcc_aarch64=False,
-            arm_registry_page=155,
+            cite_arm_registry=True,
         ),
         _feature(
             key="jcvt",
@@ -2218,10 +2149,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_JSCVT",),
             extension_names=("jscvt",),
             implies=("fp",),
-            acle_lines=(2387, 2392),
             acle_anchor="javascript-floating-point-conversion",
-            llvm_aarch64_lines=(183, 186),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "jcvt",
@@ -2248,10 +2177,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_RNG",),
             extension_names=("rng",),
             implies=(),
-            acle_lines=(1736, 1741),
             acle_anchor="random-number-generation-extension",
-            llvm_aarch64_lines=(268, 270),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "rng",
@@ -2277,10 +2204,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_MTE", "FEAT_MTE2"),
             extension_names=("memtag",),
             implies=(),
-            acle_lines=(5254, 5299),
             acle_anchor="mte-intrinsics",
-            llvm_aarch64_lines=(272, 276),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "memory_tagging",
@@ -2303,10 +2228,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_LS64", "FEAT_LS64_V", "FEAT_LS64_ACCDATA"),
             extension_names=("ls64",),
             implies=(),
-            acle_lines=(1798, 1805),
             acle_anchor="armv87-a-loadstore-64-byte-extension",
-            llvm_aarch64_lines=(309, 311),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "ls64",
@@ -2332,10 +2255,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SYSREG128", "FEAT_SYSINSTR128"),
             extension_names=("d128",),
             implies=("lse128",),
-            acle_lines=(1841, 1847),
             acle_anchor="128-bit-system-registers",
-            llvm_aarch64_lines=(466, 473),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sysreg128",
@@ -2361,10 +2282,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("FEAT_SVE_B16MM",),
             extension_names=("sve-b16mm",),
             implies=("sve",),
-            acle_lines=(2178, 2190),
             acle_anchor="brain-16-bit-floating-point-matrix-multiplication-support",
-            llvm_aarch64_lines=(613, 614),
-            llvm_aarch32_lines=None,
+            include_llvm_aarch64=True,
             contexts=(
                 _aarch64_context(
                     "sve_b16mm",
@@ -2385,10 +2304,8 @@ def _late_exact_feature_data() -> tuple[dict[str, Any], ...]:
             architecture_features=("Armv6 32-bit SIMD",),
             extension_names=(),
             implies=(),
-            acle_lines=(1699, 1712),
             acle_anchor="32-bit-simd-instructions",
-            llvm_aarch64_lines=None,
-            llvm_aarch32_lines=(85, 105),
+            include_llvm_aarch32=True,
             contexts=(
                 _context(
                     target="aarch32",
@@ -2442,10 +2359,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_CRC32",),
         extension_names=("crc",),
         implies=(),
-        acle_lines=(1731, 1735),
         acle_anchor="crc32-extension",
-        llvm_aarch64_lines=(91, 92),
-        llvm_aarch32_lines=(224, 224),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "crc32",
@@ -2485,10 +2401,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_AdvSIMD",),
         extension_names=("simd",),
         implies=("fp",),
-        acle_lines=(1925, 1952),
         acle_anchor="advanced-simd-architecture-extension-neon",
-        llvm_aarch64_lines=(70, 72),
-        llvm_aarch32_lines=(237, 237),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "advsimd",
@@ -2524,10 +2439,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_Crypto",),
         extension_names=("crypto",),
         implies=("simd", "aes", "sha2"),
-        acle_lines=(2197, 2204),
         acle_anchor="crypto-extension",
-        llvm_aarch64_lines=(81, 89),
-        llvm_aarch32_lines=(225, 225),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "crypto",
@@ -2561,10 +2475,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_AES", "FEAT_PMULL"),
         extension_names=("aes",),
         implies=("simd",),
-        acle_lines=(2207, 2216),
         acle_anchor="aes-extension",
-        llvm_aarch64_lines=(77, 78),
-        llvm_aarch32_lines=(227, 227),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "aes",
@@ -2594,10 +2507,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SHA1", "FEAT_SHA256"),
         extension_names=("sha2",),
         implies=("simd",),
-        acle_lines=(2232, 2238),
         acle_anchor="sha2-extension",
-        llvm_aarch64_lines=(74, 75),
-        llvm_aarch32_lines=(226, 226),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "sha2",
@@ -2627,10 +2539,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SHA3", "FEAT_SHA512"),
         extension_names=("sha3",),
         implies=("sha2", "simd"),
-        acle_lines=(2240, 2258),
         acle_anchor="sha3-extension",
-        llvm_aarch64_lines=(135, 136),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sha3_sha512",
@@ -2651,10 +2561,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SM3", "FEAT_SM4"),
         extension_names=("sm4",),
         implies=("simd",),
-        acle_lines=(2262, 2282),
         acle_anchor="sm4-extension",
-        llvm_aarch64_lines=(132, 133),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sm3_sm4",
@@ -2674,10 +2582,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_DotProd",),
         extension_names=("dotprod",),
         implies=("simd",),
-        acle_lines=(2405, 2410),
         acle_anchor="dot-product-extension",
-        llvm_aarch64_lines=(212, 213),
-        llvm_aarch32_lines=(228, 228),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "dotprod",
@@ -2713,10 +2620,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_FP16",),
         extension_names=("fp16",),
         implies=("fp",),
-        acle_lines=(2078, 2097),
         acle_anchor="16-bit-floating-point-data-processing-operations",
-        llvm_aarch64_lines=(141, 143),
-        llvm_aarch32_lines=(240, 240),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "fp16",
@@ -2752,10 +2658,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_FHM",),
         extension_names=("fp16fml",),
         implies=("fp16", "simd"),
-        acle_lines=(2099, 2104),
         acle_anchor="fp16-fml-extension",
-        llvm_aarch64_lines=(209, 210),
-        llvm_aarch32_lines=(247, 247),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "fp16fml",
@@ -2785,10 +2690,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_BF16",),
         extension_names=("bf16",),
         implies=("simd", "fp"),
-        acle_lines=(2116, 2133),
         acle_anchor="brain-16-bit-floating-point-support",
-        llvm_aarch64_lines=(282, 283),
-        llvm_aarch32_lines=(248, 248),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "bf16",
@@ -2821,10 +2725,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_BF16", "FEAT_SVE"),
         extension_names=("sve", "bf16"),
         implies=("bf16", "sve", "simd"),
-        acle_lines=(2130, 2134),
         acle_anchor="brain-16-bit-floating-point-support",
-        llvm_aarch64_lines=(158, 163),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve_bf16",
@@ -2845,10 +2747,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_I8MM",),
         extension_names=("i8mm",),
         implies=("simd",),
-        acle_lines=(2436, 2446),
         acle_anchor="multiplication-of-8-bit-integer-matrices",
-        llvm_aarch64_lines=(162, 163),
-        llvm_aarch32_lines=(250, 250),
+        include_llvm_aarch64=True,
+        include_llvm_aarch32=True,
         contexts=(
             _aarch64_context(
                 "i8mm",
@@ -2881,10 +2782,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_I8MM", "FEAT_SVE"),
         extension_names=("sve", "i8mm"),
         implies=("i8mm", "sve", "simd"),
-        acle_lines=(2443, 2451),
         acle_anchor="multiplication-of-8-bit-integer-matrices",
-        llvm_aarch64_lines=(158, 163),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve_i8mm",
@@ -2904,10 +2803,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE",),
         extension_names=("sve",),
         implies=("fp16", "simd"),
-        acle_lines=(1956, 1961),
         acle_anchor="scalable-vector-extension-sve",
-        llvm_aarch64_lines=(158, 159),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve",
@@ -2933,10 +2830,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE2",),
         extension_names=("sve2",),
         implies=("sve",),
-        acle_lines=(2003, 2006),
         acle_anchor="sve2",
-        llvm_aarch64_lines=(362, 364),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve2",
@@ -2956,10 +2851,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE2p1",),
         extension_names=("sve2p1",),
         implies=("sve2",),
-        acle_lines=(2007, 2010),
         acle_anchor="sve2",
-        llvm_aarch64_lines=(437, 438),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve2p1",
@@ -2979,10 +2872,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE_B16B16",),
         extension_names=("sve-b16b16",),
         implies=(),
-        acle_lines=(2141, 2160),
         acle_anchor="non-widening-brain-16-bit-floating-point-support",
-        llvm_aarch64_lines=(440, 441),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve_b16b16",
@@ -3019,9 +2910,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         ),
         notes=(
             "ACLE marks B16B16 as Alpha.",
-            "Arm feature registry 109697_2026_09_en records FEAT_SVE_B16B16 as optional from Armv9.2 and requires either FEAT_SVE2 or FEAT_SME2.",
+            f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SVE_B16B16 as optional from Armv9.2 and requires either FEAT_SVE2 or FEAT_SME2.",
         ),
-        arm_registry_page=137,
+        cite_arm_registry=True,
     ),
     _feature(
         key="sve2p2",
@@ -3030,10 +2921,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE2p2",),
         extension_names=("sve2p2",),
         implies=("sve2p1", "sve2"),
-        acle_lines=(2011, 2014),
         acle_anchor="sve2",
-        llvm_aarch64_lines=(549, 550),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve2p2",
@@ -3053,10 +2942,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE2p3",),
         extension_names=("sve2p3",),
         implies=("sve2p2", "sve2p1", "sve2"),
-        acle_lines=(2015, 2018),
         acle_anchor="sve2",
-        llvm_aarch64_lines=(607, 608),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve2p3",
@@ -3076,10 +2963,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE_AES", "FEAT_SVE_PMULL128"),
         extension_names=("sve2-aes",),
         implies=("sve2", "aes"),
-        acle_lines=(2213, 2216),
         acle_anchor="aes-extension",
-        llvm_aarch64_lines=(366, 371),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve2_aes",
@@ -3099,10 +2984,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE_SHA3",),
         extension_names=("sve2-sha3",),
         implies=("sve2", "sha3"),
-        acle_lines=(2255, 2258),
         acle_anchor="sha3-extension",
-        llvm_aarch64_lines=(379, 383),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve2_sha3",
@@ -3122,10 +3005,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE_SM4",),
         extension_names=("sve2-sm4",),
         implies=("sve2", "sm4"),
-        acle_lines=(2267, 2282),
         acle_anchor="sm4-extension",
-        llvm_aarch64_lines=(373, 377),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sve2_sm4",
@@ -3145,10 +3026,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SME",),
         extension_names=("sme",),
         implies=("bf16", "fp16"),
-        acle_lines=(2027, 2049),
         acle_anchor="scalable-matrix-extension-sme",
-        llvm_aarch64_lines=(411, 412),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sme",
@@ -3171,10 +3050,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SME2",),
         extension_names=("sme2",),
         implies=("sme",),
-        acle_lines=(2037, 2049),
         acle_anchor="scalable-matrix-extension-sme",
-        llvm_aarch64_lines=(427, 428),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sme2",
@@ -3194,10 +3071,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SME2p1",),
         extension_names=("sme2p1",),
         implies=("sme2", "sme"),
-        acle_lines=(2037, 2049),
         acle_anchor="scalable-matrix-extension-sme",
-        llvm_aarch64_lines=(450, 451),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sme2p1",
@@ -3217,10 +3092,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SME_B16B16",),
         extension_names=("sme-b16b16",),
         implies=("sme2", "sve_b16b16"),
-        acle_lines=(2161, 2163),
         acle_anchor="non-widening-brain-16-bit-floating-point-support",
-        llvm_aarch64_lines=(443, 445),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sme_b16b16",
@@ -3238,9 +3111,9 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         ),
         notes=(
             "ACLE marks B16B16 as Alpha.",
-            "Arm feature registry 109697_2026_09_en records FEAT_SME_B16B16 as optional from Armv9.2 and requires FEAT_SME2 plus FEAT_SVE_B16B16.",
+            f"Arm feature registry {ARM_FEATURE_REGISTRY_DOCUMENT_ID} records FEAT_SME_B16B16 as optional from Armv9.2 and requires FEAT_SME2 plus FEAT_SVE_B16B16.",
         ),
-        arm_registry_page=135,
+        cite_arm_registry=True,
     ),
     _feature(
         key="sme2p2",
@@ -3249,10 +3122,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SME2p2",),
         extension_names=("sme2p2",),
         implies=("sme2p1", "sme2", "sme"),
-        acle_lines=(2037, 2049),
         acle_anchor="scalable-matrix-extension-sme",
-        llvm_aarch64_lines=(543, 544),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sme2p2",
@@ -3272,10 +3143,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SME2p3",),
         extension_names=("sme2p3",),
         implies=("sme2p2", "sme2p1", "sme2", "sme"),
-        acle_lines=(2037, 2049),
         acle_anchor="scalable-matrix-extension-sme",
-        llvm_aarch64_lines=(610, 611),
-        llvm_aarch32_lines=None,
+        include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
                 "sme2p3",
@@ -3295,10 +3164,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_MVE",),
         extension_names=("mve",),
         implies=("dsp",),
-        acle_lines=(2055, 2062),
         acle_anchor="m-profile-vector-extension",
-        llvm_aarch64_lines=None,
-        llvm_aarch32_lines=(232, 232),
+        include_llvm_aarch32=True,
         contexts=(
             _m_profile_context(
                 "mve",
@@ -3325,10 +3192,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_MVE", "MVE floating-point"),
         extension_names=("mve.fp",),
         implies=("mve", "dsp", "fp", "fp16"),
-        acle_lines=(2055, 2062),
         acle_anchor="m-profile-vector-extension",
-        llvm_aarch64_lines=None,
-        llvm_aarch32_lines=(233, 234),
+        include_llvm_aarch32=True,
         contexts=(
             _m_profile_context(
                 "mve_fp",
@@ -3362,10 +3227,8 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_CDE",),
         extension_names=("cdecp<N>",),
         implies=(),
-        acle_lines=(2648, 2664),
         acle_anchor="custom-datapath-extension",
-        llvm_aarch64_lines=None,
-        llvm_aarch32_lines=(252, 259),
+        include_llvm_aarch32=True,
         contexts=(
             _m_profile_context(
                 "cde",
@@ -3412,6 +3275,232 @@ _DEFAULT_MANIFEST_DATA: Mapping[str, Any] = {
 DEFAULT_FEATURE_FLAG_MANIFEST = parse_feature_flag_manifest(_DEFAULT_MANIFEST_DATA)
 
 
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_SPAN_ANCHOR_RE = re.compile(r'<span\s+id="([^"]+)"\s*>\s*</span>')
+
+
+@dataclass(frozen=True, slots=True)
+class _MarkdownSection:
+    level: int
+    slug: str
+    span_ids: tuple[str, ...]
+    start_line: int
+    end_line: int
+
+
+def _github_heading_slug(heading: str) -> str:
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", heading)
+    text = text.replace("`", "").strip().lower()
+    text = re.sub(r"[^\w\s-]", "", text)
+    return text.replace(" ", "-")
+
+
+def _index_markdown_sections(lines: Sequence[str]) -> tuple[dict[str, _MarkdownSection], dict[str, _MarkdownSection]]:
+    in_fence: tuple[str, int] | None = None
+    raw_sections: list[list[Any]] = []
+    slug_counts: dict[str, int] = {}
+    pending_spans: list[str] = []
+
+    for line_number, line in enumerate(lines, start=1):
+        fence_match = _FENCE_RE.match(line)
+        if fence_match is not None:
+            marker, trailing = fence_match.group(1), fence_match.group(2)
+            if in_fence is None:
+                in_fence = (marker[0], len(marker))
+            elif (
+                marker[0] == in_fence[0]
+                and len(marker) >= in_fence[1]
+                and not trailing.strip()
+            ):
+                in_fence = None
+            continue
+        if in_fence is not None:
+            continue
+        span_match = _SPAN_ANCHOR_RE.search(line)
+        if span_match is not None:
+            pending_spans.append(span_match.group(1))
+            continue
+        heading_match = _HEADING_RE.match(line)
+        if heading_match is not None:
+            level = len(heading_match.group(1))
+            base_slug = _github_heading_slug(heading_match.group(2))
+            count = slug_counts.get(base_slug, 0)
+            slug_counts[base_slug] = count + 1
+            slug = base_slug if count == 0 else f"{base_slug}-{count}"
+            raw_sections.append([level, slug, tuple(pending_spans), line_number, len(lines)])
+            pending_spans = []
+        elif line.strip():
+            pending_spans = []
+
+    for index, section in enumerate(raw_sections):
+        for following in raw_sections[index + 1 :]:
+            if following[0] <= section[0]:
+                section[4] = following[3] - 1
+                break
+
+    by_slug: dict[str, _MarkdownSection] = {}
+    by_span: dict[str, _MarkdownSection] = {}
+    for level, slug, span_ids, start_line, end_line in raw_sections:
+        entry = _MarkdownSection(level, slug, span_ids, start_line, end_line)
+        by_slug.setdefault(slug, entry)
+        for span_id in span_ids:
+            by_span.setdefault(span_id, entry)
+    return by_slug, by_span
+
+
+def _resolve_section_macro_lines(
+    lines: Sequence[str],
+    section: _MarkdownSection,
+    macros: Sequence[str],
+) -> tuple[int, int]:
+    blocks: list[tuple[int, int]] = []
+    block_start: int | None = None
+    in_fence: tuple[str, int] | None = None
+
+    for line_number in range(section.start_line, section.end_line + 1):
+        text = lines[line_number - 1]
+        fence_match = _FENCE_RE.match(text)
+        if fence_match is not None:
+            marker, trailing = fence_match.group(1), fence_match.group(2)
+            if in_fence is None:
+                in_fence = (marker[0], len(marker))
+                if block_start is None:
+                    block_start = line_number
+            elif (
+                marker[0] == in_fence[0]
+                and len(marker) >= in_fence[1]
+                and not trailing.strip()
+            ):
+                in_fence = None
+            continue
+        if in_fence is not None:
+            continue
+        if not text.strip():
+            if block_start is not None:
+                blocks.append((block_start, line_number - 1))
+                block_start = None
+        elif block_start is None:
+            block_start = line_number
+    if block_start is not None:
+        blocks.append((block_start, section.end_line))
+
+    patterns = tuple(re.compile(rf"\b{re.escape(macro)}\b") for macro in macros)
+    matched: list[tuple[int, int]] = []
+    for start_line, end_line in blocks:
+        if (
+            start_line == section.start_line
+            and end_line == section.start_line
+            and _HEADING_RE.match(lines[start_line - 1]) is not None
+        ):
+            continue
+        block_text = "\n".join(lines[start_line - 1 : end_line])
+        if any(pattern.search(block_text) for pattern in patterns):
+            matched.append((start_line, end_line))
+    if matched:
+        return matched[0][0], matched[-1][1]
+    return section.start_line, section.start_line
+
+
+def _replace_source_refs(
+    sources: tuple[SourceRef, ...],
+    replacements: Mapping[str, SourceRef],
+) -> tuple[SourceRef, ...]:
+    return tuple(replacements.get(source.id, source) for source in sources)
+
+
+def resolve_feature_flag_citations(
+    mappings: Sequence[FeatureFlagMapping],
+    acle_markdown_path: Path | str,
+    *,
+    strict: bool = True,
+) -> tuple[FeatureFlagMapping, ...]:
+    """Resolve ACLE feature-citation line ranges from the pinned Markdown file.
+
+    Each ``ARM-software/acle`` source reference whose URL carries a section
+    anchor and omits explicit line numbers is matched against ``acle.md``.
+    When ``strict`` is true, missing anchors raise ``FeatureFlagManifestError``.
+    """
+
+    lines = Path(acle_markdown_path).read_text(encoding="utf-8").splitlines()
+    by_slug, by_span = _index_markdown_sections(lines)
+
+    resolved: list[FeatureFlagMapping] = []
+    missing_anchors: list[str] = []
+    for mapping in mappings:
+        replacements: dict[str, SourceRef] = {}
+        for source in mapping.sources:
+            if (
+                source.repository != "ARM-software/acle"
+                or source.start_line is not None
+                or not source.url
+                or "#" not in source.url
+            ):
+                continue
+            anchor = source.url.split("#", 1)[1]
+            section = by_slug.get(anchor) or by_span.get(anchor)
+            if section is None:
+                if strict:
+                    missing_anchors.append(f"{mapping.key} (#{anchor})")
+                continue
+            start_line, end_line = _resolve_section_macro_lines(
+                lines, section, mapping.acle_macros
+            )
+            replacements[source.id] = replace(
+                source,
+                start_line=start_line,
+                end_line=end_line,
+            )
+        if not replacements:
+            resolved.append(mapping)
+            continue
+        updated_contexts = tuple(
+            replace(
+                context,
+                sources=_replace_source_refs(context.sources, replacements),
+                compiler_flags=tuple(
+                    replace(
+                        flag,
+                        provenance=replace(
+                            flag.provenance,
+                            sources=_replace_source_refs(
+                                flag.provenance.sources, replacements
+                            ),
+                        ),
+                    )
+                    for flag in context.compiler_flags
+                ),
+            )
+            for context in mapping.contexts
+        )
+        resolved.append(
+            replace(
+                mapping,
+                sources=_replace_source_refs(mapping.sources, replacements),
+                contexts=updated_contexts,
+            )
+        )
+
+    if missing_anchors:
+        details = ", ".join(sorted(missing_anchors))
+        raise FeatureFlagManifestError(
+            "feature-flag ACLE anchor(s) not found in pinned acle.md: " + details
+        )
+    return tuple(resolved)
+
+
+def validate_feature_flag_citations(
+    acle_markdown_path: Path | str,
+    mappings: Sequence[FeatureFlagMapping] | None = None,
+) -> tuple[FeatureFlagMapping, ...]:
+    """Validate that every feature-flag ACLE anchor resolves in ``acle.md``."""
+
+    selected = DEFAULT_FEATURE_FLAG_MANIFEST if mappings is None else mappings
+    return resolve_feature_flag_citations(
+        selected, acle_markdown_path, strict=True
+    )
+
+
 __all__ = [
     "ACLE_REVISION",
     "ARM_FEATURE_REGISTRY_DOCUMENT_ID",
@@ -3425,6 +3514,7 @@ __all__ = [
     "GCC_MANUAL_VERSION",
     "LLVM_REVISION",
     "LLVM_TAG",
+    "LLVM_VERSION",
     "ResolutionStatus",
     "SCHEMA_VERSION",
     "TargetContext",
@@ -3433,5 +3523,7 @@ __all__ = [
     "load_feature_flag_manifest",
     "mappings_for_macro",
     "parse_feature_flag_manifest",
+    "resolve_feature_flag_citations",
     "unresolved_compilation_requirements",
+    "validate_feature_flag_citations",
 ]

@@ -58,6 +58,7 @@ baseline AArch64 facility.
 
 ## Pinned sources
 
+<!-- pins:start -->
 | Source | Revision | Purpose |
 | --- | --- | --- |
 | [Arm ACLE](https://github.com/ARM-software/acle/tree/74fa229b09d1c5af533a88e387e470c26494953f) | `74fa229b09d1c5af533a88e387e470c26494953f` (2026-11-18) | Primary semantics, availability, maturity, general ACLE declarations, and the Neon/MVE intrinsic databases |
@@ -70,36 +71,42 @@ ACLE uses continuous publication after its 2026Q1 release. The Dash feed
 version is therefore `/74fa229b09d1`: the immutable ACLE commit is the update
 token, while Dash's leading-slash convention hides it as an internal snapshot
 identifier instead of presenting it as an upstream release number.
+<!-- pins:end -->
+
+All pinned upstream revisions, file digests, and generated-header digests live
+in one manifest at `generator/src/arm_acle_docset/pins.json`. ACLE feature
+citation line ranges are resolved dynamically from the pinned `main/acle.md`
+via section anchors during build and verification, and Arm feature registry
+citations use searchable `FEAT_*` identifiers instead of brittle PDF page
+numbers.
 
 ### Performance evidence
 
 Latency, reciprocal throughput, micro-op count, and execution-resource values
 are included only when the converter can join an instruction form to an
-applicable pinned LLVM 23.1.6 scheduling model. These values are compiler model
+applicable pinned LLVM scheduling model. These values are compiler model
 estimates produced by LLVM tooling, not measurements from physical hardware.
 They are labeled per microarchitecture and never generalized across CPUs.
 
 The model profiles cover Cortex-A55, Neoverse N1, Neoverse V1, Neoverse N2,
 Cortex-M55, and Cortex-M85. A profile that LLVM marks incomplete is labeled as
-partial. If LLVM 23.1.6 has no applicable model, including SME and SME2, the
-page states that reason and publishes no invented value.
+partial. If the pinned LLVM release has no applicable model, including SME and
+SME2, the page states that reason and publishes no invented value.
 
 ## Reproduce the docset
 
 Requirements:
 
-- CPython 3.14.10 exactly, as selected by `.python-version`;
+- CPython 3.14.x, as selected by `.python-version`;
 - [uv](https://docs.astral.sh/uv/) with the committed `generator/uv.lock`;
-- `clang-tblgen`, `llvm-mca`, and `llvm-mc` 23.1.6 from the pinned LLVM
-  release; and
+- `clang-tblgen`, `llvm-mca`, and `llvm-mc` matching the LLVM version pinned in
+  `generator/src/arm_acle_docset/pins.json`; and
 - network access for the initial fetch. A verified cache supports subsequent
   offline builds.
 
-Release generation also fails closed unless CPython's embedded SQLite and
-zlib runtimes and the byte-affecting Python packages match the pinned build
-identity: SQLite 3.53.1 (including its source ID and compile-options digest),
-zlib 1.2.12, Jinja2 3.1.6, MarkupSafe 3.0.4, markdown-it-py 3.0.0, and mdurl
-0.1.2.
+Release builds record the observed CPython, SQLite, zlib, and locked Python
+package versions in `Contents/Resources/build-manifest.json` while allowing any
+CPython 3.14.x runtime with the locked `uv.lock` dependencies.
 
 From `docsets/Arm_C_Language_Extensions`, install the locked environment and
 run the explicit fetch, conversion, and verification stages:
@@ -131,8 +138,9 @@ same-UID process is outside the isolation claim.
 
 The build regenerates and verifies the six public LLVM Arm headers, then runs
 all six fixed performance profiles before normalization. All three LLVM tools
-must report 23.1.6. The build records the observed SHA-256 of every resolved
-executable and its normalized complete `--version` output, then re-probes each
+must report the pinned LLVM version. The build records the observed SHA-256 of
+every resolved executable and its host-normalized `--version` output (stripping
+host-specific `Default target:` and `Host CPU:` lines), then re-probes each
 tool after use; identity drift aborts the build. The recorded LLVM release tag
 and source revision are declared provenance, not cryptographic proof of how an
 arbitrary binary was built.
@@ -154,14 +162,17 @@ Arm_C_Language_Extensions.tgz
 
 The bundle records its release inputs in
 `Contents/Resources/build-manifest.json`. The schema binds the exact generator
-entry point, lock and project files, Python sources, templates, icons, notices,
-licenses, complete source lock, build-runtime identity, release/subset mode,
-ordered CPU profiles, and the three LLVM tool identities observed during the
-build. Normal verification rehashes the current build inputs, source lock, and
-runtime; it does not need access to the original LLVM executables. It also
-regenerates the canonical archive and compares its byte digest, member order,
-types, metadata, sizes, and hashes with the current bundle, so a missing, stale,
-or substituted `.tgz` fails verification.
+entry point, `pins.json`, lock and project files, Python sources, templates,
+icons, notices, licenses, complete source lock, observed build-runtime
+identity, release/subset mode, ordered CPU profiles, and the three LLVM tool
+identities observed during the build. Normal verification checks that
+`docset.json`, `NOTICE.md`, `LICENSES/README.md`, and `README.md` match
+`pins.json`, rehashes the current build inputs and source lock, and validates
+the bundle and archive without needing access to the original LLVM executables.
+It verifies every archive member's path, ordering, type, mode, ownership,
+timestamp, size, and SHA-256 against the bundle (plus the full canonical `.tgz`
+byte digest when zlib matches), so a missing, stale, or substituted `.tgz`
+fails verification.
 
 To prove that a populated source directory is sufficient without network
 access, pass it to the build explicitly:
@@ -170,9 +181,9 @@ access, pass it to the build explicitly:
 uv run --frozen --project generator python generate_docset.py build \
   --source-dir /path/to/verified/arm-acle-sources \
   --offline \
-  --clang-tblgen /path/to/llvm-23.1.6/bin/clang-tblgen \
-  --llvm-mca /path/to/llvm-23.1.6/bin/llvm-mca \
-  --llvm-mc /path/to/llvm-23.1.6/bin/llvm-mc \
+  --clang-tblgen /path/to/llvm/bin/clang-tblgen \
+  --llvm-mca /path/to/llvm/bin/llvm-mca \
+  --llvm-mc /path/to/llvm/bin/llvm-mc \
   --output-dir .
 ```
 
@@ -190,11 +201,11 @@ the converter are licensed under Apache-2.0. LLVM-derived declaration and
 scheduling-model data is licensed under Apache-2.0 WITH LLVM-exception.
 The Arm A-profile feature registry remains subject to its Arm Proprietary
 Notice. The generator retains only factual minimum-version and dependency
-relationships with page-level citations; it does not redistribute the source
+relationships with feature-level citations; it does not redistribute the source
 document or copy its prose, tables, or images.
-GCC 16.2.0 option pages are licensed under
-GFDL-1.3-invariants-or-later; the generated pages retain factual option
-spellings and citations without copying GCC manual prose.
+GCC option pages are licensed under GFDL-1.3-invariants-or-later; the generated
+pages retain factual option spellings and citations without copying GCC manual
+prose.
 
 For the portions of generated pages that adapt CC BY-SA ACLE specification
 material, CC BY-SA 4.0 is the Adapter's License for the new copyrightable
@@ -217,6 +228,19 @@ change, trademark, and license notices distributed with this contribution.
 
 Please report missing entries, incorrect signatures or requirements, broken
 offline links, or source mismatches through this repository's issue tracker.
-Updates should change the source manifest pins and hashes, regenerate the full
-archive, review the catalog/provenance diff, run the converter tests, and verify
-the resulting Dash archive before submission.
+
+To update upstream pins without editing individual files by hand:
+
+```bash
+uv run --frozen --project generator python generate_docset.py bump \
+  --acle-revision <40-char-sha>
+
+uv run --frozen --project generator python generate_docset.py sync --check
+```
+
+`bump` fetches updated upstream SHA-256 digests into `pins.json` (and
+recomputes generated-header hashes when `--llvm-version`, `--llvm-commit`, and
+`--clang-tblgen` are passed), validates all ACLE feature anchors against the
+new `main/acle.md`, and synchronizes `docset.json`, `NOTICE.md`,
+`LICENSES/README.md`, and `README.md`. Then run `fetch`, `build`, `pytest`, and
+`verify` before submission.

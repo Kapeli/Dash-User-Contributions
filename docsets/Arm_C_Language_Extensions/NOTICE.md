@@ -48,7 +48,7 @@ A-profile architecture*, document ID `109697_2026_09_en`, version 1.0, issue
 
 The source document remains subject to its Arm Proprietary Notice. The
 generator records only the factual minimum-version and dependency relationships
-needed by feature mappings, together with page-level source references. Its
+needed by feature mappings, together with feature-level source references. Its
 prose, tables, images, and PDF are not copied into or distributed with the
 docset, archive, or source cache.
 

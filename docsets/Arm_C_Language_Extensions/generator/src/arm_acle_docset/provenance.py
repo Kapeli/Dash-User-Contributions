@@ -47,13 +47,14 @@ def collect_callable_sources(callable_: ConcreteCallable) -> tuple[SourceRef, ..
             source.path,
             source.start_line,
             source.end_line,
+            source.url,
         )
         previous = seen.get(key)
         if previous is None:
             seen[key] = source
             deduplicated.append(source)
             continue
-        if previous.license_id != source.license_id or previous.url != source.url:
+        if previous.license_id != source.license_id:
             raise ValueError(
                 "conflicting source metadata for "
                 f"{source.repository}@{source.commit}:{source.path}:"
