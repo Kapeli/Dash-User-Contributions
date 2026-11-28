@@ -232,10 +232,12 @@ def load_pins(path: Path | None = None) -> SourcePins:
     return parse_pins(payload)
 
 
-def write_pins(pins: SourcePins, path: Path | None = None) -> None:
+def write_pins(pins: SourcePins, path: Path | None = None) -> SourcePins:
+    validated = parse_pins(pins.to_json_dict())
     target = PINS_PATH if path is None else Path(path)
-    rendered = json.dumps(pins.to_json_dict(), indent=2, ensure_ascii=True) + "\n"
+    rendered = json.dumps(validated.to_json_dict(), indent=2, ensure_ascii=True) + "\n"
     target.write_text(rendered, encoding="utf-8", newline="\n")
+    return validated
 
 
 PINS = load_pins()

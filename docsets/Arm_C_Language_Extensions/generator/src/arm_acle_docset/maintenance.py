@@ -19,9 +19,10 @@ from .pins import (
     ArmFeatureRegistryPin,
     GCCPin,
     LLVMPin,
-    PINS,
     PINS_PATH,
     SourcePins,
+    load_pins,
+    parse_pins,
     write_pins,
 )
 from .sources.feature_flags import validate_feature_flag_citations
@@ -32,6 +33,15 @@ PINS_BLOCK_END = "<!-- pins:end -->"
 _PINS_BLOCK_RE = re.compile(
     rf"{re.escape(PINS_BLOCK_START)}.*?{re.escape(PINS_BLOCK_END)}",
     re.DOTALL,
+)
+_LLVM_VERSION_RE = re.compile(r"(?:Homebrew )?LLVM version\s+([^\s]+)")
+_ACLE_LICENSE_FILES: tuple[tuple[str, str], ...] = (
+    ("main/LICENSE.md", "LICENSES/ARM-ACLE-SPECIFICATION.md"),
+    ("tools/LICENSE.md", "LICENSES/ARM-ACLE-TOOLS.md"),
+    ("main/TRADEMARK_NOTICE.md", "LICENSES/ARM-TRADEMARK-NOTICE.md"),
+)
+_LLVM_LICENSE_FILES: tuple[tuple[str, str], ...] = (
+    ("llvm/LICENSE.TXT", "LICENSES/LLVM.txt"),
 )
 _TABLEGEN_TARGETS = (
     ("arm_neon.td", "--gen-arm-neon", "arm_neon.h"),
@@ -233,13 +243,14 @@ def sync_metadata(
     pins: SourcePins | None = None,
     *,
     check: bool = False,
+    pins_path: Path | None = None,
 ) -> tuple[Path, ...]:
     """Synchronize or verify contribution metadata files against ``pins.json``.
 
     Returns the paths that changed (or would change when ``check=True``).
     """
 
-    active_pins = PINS if pins is None else pins
+    active_pins = load_pins(pins_path) if pins is None else pins
     root = Path(contribution_dir)
     docset_json_path = root / "docset.json"
     notice_path = root / "NOTICE.md"
@@ -292,11 +303,52 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _validate_sha1_arg(value: str, flag_name: str) -> str:
+    if len(value) != 40 or any(ch not in "0123456789abcdef" for ch in value):
+        raise ValueError(
+            f"{flag_name} must be a 40-character lowercase hexadecimal SHA-1: {value!r}"
+        )
+    return value
+
+
+def _validate_non_empty_arg(value: str, flag_name: str) -> str:
+    if not value.strip() or value != value.strip():
+        raise ValueError(f"{flag_name} must be a non-empty trimmed string")
+    return value
+
+
+def _verify_clang_tblgen_version(clang_tblgen: Path, expected_version: str) -> None:
+    try:
+        completed = subprocess.run(
+            [str(clang_tblgen), "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(
+            f"cannot execute clang-tblgen --version ({clang_tblgen}): {error}"
+        ) from error
+    output = f"{completed.stdout}\n{completed.stderr}"
+    match = _LLVM_VERSION_RE.search(output)
+    if completed.returncode != 0 or match is None:
+        raise RuntimeError(
+            f"could not determine clang-tblgen version from {clang_tblgen}"
+        )
+    if match.group(1) != expected_version:
+        raise RuntimeError(
+            f"clang-tblgen {expected_version} is required; found {match.group(1)}"
+        )
+
+
 def _recompute_generated_header_hashes(
     tablegen_bytes: Mapping[str, bytes],
     *,
     clang_tblgen: Path,
+    expected_version: str,
 ) -> dict[str, str]:
+    _verify_clang_tblgen_version(clang_tblgen, expected_version)
     with tempfile.TemporaryDirectory(prefix=".arm-acle-bump-") as temp_dir:
         root = Path(temp_dir)
         td_dir = root / "td"
@@ -309,21 +361,26 @@ def _recompute_generated_header_hashes(
         hashes: dict[str, str] = {}
         for source_name, backend, output_name in _TABLEGEN_TARGETS:
             output = out_dir / output_name
-            completed = subprocess.run(
-                [
-                    str(clang_tblgen),
-                    backend,
-                    "-I",
-                    str(td_dir),
-                    "-o",
-                    str(output),
-                    str(td_dir / source_name),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
+            try:
+                completed = subprocess.run(
+                    [
+                        str(clang_tblgen),
+                        backend,
+                        "-I",
+                        str(td_dir),
+                        "-o",
+                        str(output),
+                        str(td_dir / source_name),
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise RuntimeError(
+                    f"cannot generate {output_name} with clang-tblgen: {error}"
+                ) from error
             if completed.returncode != 0:
                 details = (completed.stderr or completed.stdout).strip()
                 raise RuntimeError(
@@ -356,11 +413,61 @@ def bump_pins(
 ) -> tuple[SourcePins, tuple[Path, ...]]:
     """Fetch updated upstream digests, update ``pins.json``, and sync metadata."""
 
-    current = PINS if pins is None else pins
+    current = load_pins(pins_path) if pins is None else pins
+    root = Path(contribution_dir)
+
+    # Validate explicit CLI inputs up front before making network calls or
+    # mutating any file on disk.
+    if acle_revision is not None:
+        _validate_sha1_arg(acle_revision, "--acle-revision")
+    if acle_date is not None:
+        _validate_non_empty_arg(acle_date, "--acle-date")
+    if llvm_version is not None or llvm_commit is not None or llvm_tag is not None:
+        if llvm_version is None or llvm_commit is None:
+            raise ValueError(
+                "bumping LLVM requires both --llvm-version and --llvm-commit"
+            )
+        if clang_tblgen is None:
+            raise ValueError(
+                "bumping LLVM requires --clang-tblgen to recompute generated header hashes"
+            )
+        _validate_non_empty_arg(llvm_version, "--llvm-version")
+        _validate_sha1_arg(llvm_commit, "--llvm-commit")
+        if llvm_tag is not None:
+            _validate_non_empty_arg(llvm_tag, "--llvm-tag")
+        _verify_clang_tblgen_version(clang_tblgen, llvm_version)
+    if gcc_manual_version is not None:
+        _validate_non_empty_arg(gcc_manual_version, "--gcc-manual-version")
+    if gcc_validation_commit is not None:
+        _validate_sha1_arg(gcc_validation_commit, "--gcc-validation-commit")
+    registry_updates: dict[str, str] = {}
+    for field_name, flag_name, value in (
+        ("document_id", "--arm-registry-id", arm_registry_id),
+        ("version", "--arm-registry-version", arm_registry_version),
+        ("issue", "--arm-registry-issue", arm_registry_issue),
+        ("date", "--arm-registry-date", arm_registry_date),
+        ("date_display", "--arm-registry-date-display", arm_registry_date_display),
+        (
+            "copyright_years",
+            "--arm-registry-copyright-years",
+            arm_registry_copyright_years,
+        ),
+        ("url", "--arm-registry-url", arm_registry_url),
+    ):
+        if value is not None:
+            registry_updates[field_name] = _validate_non_empty_arg(value, flag_name)
+    if "url" in registry_updates and not registry_updates["url"].startswith("https://"):
+        raise ValueError("--arm-registry-url must use HTTPS")
+
     new_acle = current.acle
     new_llvm = current.llvm
     new_gcc = current.gcc
-    new_registry = current.arm_feature_registry
+    new_registry = (
+        replace(current.arm_feature_registry, **registry_updates)
+        if registry_updates
+        else current.arm_feature_registry
+    )
+    license_updates: dict[Path, bytes] = {}
 
     if acle_revision is not None:
         resolved_date = acle_date or _fetch_github_commit_date(
@@ -384,21 +491,19 @@ def bump_pins(
                 tmp_md.write(acle_markdown_bytes)
                 tmp_md.flush()
                 validate_feature_flag_citations(Path(tmp_md.name))
+        for upstream_license, local_rel in _ACLE_LICENSE_FILES:
+            url = (
+                "https://raw.githubusercontent.com/ARM-software/acle/"
+                f"{acle_revision}/{upstream_license}"
+            )
+            license_updates[root / local_rel] = _download_bytes(url)
         new_acle = ACLEPin(
             revision=acle_revision,
             date=resolved_date,
             files=MappingProxyType(acle_files),
         )
 
-    if llvm_version is not None or llvm_commit is not None or llvm_tag is not None:
-        if llvm_version is None or llvm_commit is None:
-            raise ValueError(
-                "bumping LLVM requires both --llvm-version and --llvm-commit"
-            )
-        if clang_tblgen is None:
-            raise ValueError(
-                "bumping LLVM requires --clang-tblgen to recompute generated header hashes"
-            )
+    if llvm_version is not None and llvm_commit is not None and clang_tblgen is not None:
         resolved_tag = llvm_tag or f"llvmorg-{llvm_version}"
         td_bytes: dict[str, bytes] = {}
         td_hashes: dict[str, str] = {}
@@ -418,8 +523,16 @@ def bump_pins(
             )
             header_hashes[filename] = _sha256_bytes(_download_bytes(url))
         generated_hashes = _recompute_generated_header_hashes(
-            td_bytes, clang_tblgen=clang_tblgen
+            td_bytes,
+            clang_tblgen=clang_tblgen,
+            expected_version=llvm_version,
         )
+        for upstream_license, local_rel in _LLVM_LICENSE_FILES:
+            url = (
+                "https://raw.githubusercontent.com/llvm/llvm-project/"
+                f"{llvm_commit}/{upstream_license}"
+            )
+            license_updates[root / local_rel] = _download_bytes(url)
         new_llvm = LLVMPin(
             version=llvm_version,
             tag=resolved_tag,
@@ -449,33 +562,26 @@ def bump_pins(
             validation_files=MappingProxyType(validation_files),
         )
 
-    registry_updates: dict[str, str] = {}
-    if arm_registry_id is not None:
-        registry_updates["document_id"] = arm_registry_id
-    if arm_registry_version is not None:
-        registry_updates["version"] = arm_registry_version
-    if arm_registry_issue is not None:
-        registry_updates["issue"] = arm_registry_issue
-    if arm_registry_date is not None:
-        registry_updates["date"] = arm_registry_date
-    if arm_registry_date_display is not None:
-        registry_updates["date_display"] = arm_registry_date_display
-    if arm_registry_copyright_years is not None:
-        registry_updates["copyright_years"] = arm_registry_copyright_years
-    if arm_registry_url is not None:
-        registry_updates["url"] = arm_registry_url
-    if registry_updates:
-        new_registry = replace(current.arm_feature_registry, **registry_updates)
-
-    updated = SourcePins(
-        acle=new_acle,
-        llvm=new_llvm,
-        gcc=new_gcc,
-        arm_feature_registry=new_registry,
+    updated = parse_pins(
+        SourcePins(
+            acle=new_acle,
+            llvm=new_llvm,
+            gcc=new_gcc,
+            arm_feature_registry=new_registry,
+        ).to_json_dict()
     )
     write_pins(updated, path=PINS_PATH if pins_path is None else pins_path)
-    synced = sync_metadata(contribution_dir, updated, check=False)
-    return updated, synced
+
+    updated_licenses: list[Path] = []
+    for path, content in license_updates.items():
+        current_bytes = path.read_bytes() if path.exists() else None
+        if current_bytes != content:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            updated_licenses.append(path)
+
+    synced = sync_metadata(root, updated, check=False)
+    return updated, tuple((*updated_licenses, *synced))
 
 
 __all__ = [

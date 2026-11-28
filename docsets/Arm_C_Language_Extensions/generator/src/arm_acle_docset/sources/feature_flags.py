@@ -805,7 +805,7 @@ def _feature(
     architecture_features: Sequence[str],
     extension_names: Sequence[str],
     implies: Sequence[str],
-    acle_anchor: str,
+    acle_anchor: str | Sequence[str],
     contexts: Sequence[dict[str, Any]],
     include_llvm_aarch64: bool = False,
     include_llvm_aarch32: bool = False,
@@ -815,13 +815,17 @@ def _feature(
     include_gcc_aarch64: bool = True,
     cite_arm_registry: bool = False,
 ) -> dict[str, Any]:
+    anchors = (acle_anchor,) if isinstance(acle_anchor, str) else tuple(acle_anchor)
+    if not anchors:
+        raise FeatureFlagManifestError(f"{key}: at least one acle_anchor is required")
     sources = [
         _source(
             key,
             "acle",
             path="main/acle.md",
-            anchor=acle_anchor,
+            anchor=anchor,
         )
+        for anchor in anchors
     ]
     if include_llvm_aarch64:
         sources.append(
@@ -2539,7 +2543,7 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SHA3", "FEAT_SHA512"),
         extension_names=("sha3",),
         implies=("sha2", "simd"),
-        acle_anchor="sha3-extension",
+        acle_anchor=("sha512-extension", "sha3-extension"),
         include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
@@ -2561,7 +2565,7 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SM3", "FEAT_SM4"),
         extension_names=("sm4",),
         implies=("simd",),
-        acle_anchor="sm4-extension",
+        acle_anchor=("sm3-extension", "sm4-extension"),
         include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
@@ -2690,7 +2694,7 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_BF16",),
         extension_names=("bf16",),
         implies=("simd", "fp"),
-        acle_anchor="brain-16-bit-floating-point-support",
+        acle_anchor=("brain-16-bit-floating-point-support", "arm_bf16h"),
         include_llvm_aarch64=True,
         include_llvm_aarch32=True,
         contexts=(
@@ -3005,7 +3009,7 @@ _FEATURE_DATA: tuple[dict[str, Any], ...] = (
         architecture_features=("FEAT_SVE_SM4",),
         extension_names=("sve2-sm4",),
         implies=("sve2", "sm4"),
-        acle_anchor="sm4-extension",
+        acle_anchor=("sm3-extension", "sm4-extension"),
         include_llvm_aarch64=True,
         contexts=(
             _aarch64_context(
@@ -3296,6 +3300,30 @@ def _github_heading_slug(heading: str) -> str:
     return text.replace(" ", "-")
 
 
+def _fence_transition(
+    line: str,
+    in_fence: tuple[str, int] | None,
+) -> tuple[bool, tuple[str, int] | None]:
+    """Return ``(is_fence_line, next_fence_state)`` per CommonMark §4.5."""
+
+    fence_match = _FENCE_RE.match(line)
+    if fence_match is None:
+        return False, in_fence
+    marker, trailing = fence_match.group(1), fence_match.group(2)
+    if in_fence is None:
+        if marker[0] == "`" and "`" in trailing:
+            # Inline code span such as ```"sme_za_state"```, not a code fence.
+            return False, None
+        return True, (marker[0], len(marker))
+    if (
+        marker[0] == in_fence[0]
+        and len(marker) >= in_fence[1]
+        and not trailing.strip()
+    ):
+        return True, None
+    return False, in_fence
+
+
 def _index_markdown_sections(lines: Sequence[str]) -> tuple[dict[str, _MarkdownSection], dict[str, _MarkdownSection]]:
     in_fence: tuple[str, int] | None = None
     raw_sections: list[list[Any]] = []
@@ -3303,24 +3331,14 @@ def _index_markdown_sections(lines: Sequence[str]) -> tuple[dict[str, _MarkdownS
     pending_spans: list[str] = []
 
     for line_number, line in enumerate(lines, start=1):
-        fence_match = _FENCE_RE.match(line)
-        if fence_match is not None:
-            marker, trailing = fence_match.group(1), fence_match.group(2)
-            if in_fence is None:
-                in_fence = (marker[0], len(marker))
-            elif (
-                marker[0] == in_fence[0]
-                and len(marker) >= in_fence[1]
-                and not trailing.strip()
-            ):
-                in_fence = None
+        is_fence, in_fence = _fence_transition(line, in_fence)
+        if is_fence or in_fence is not None:
             continue
-        if in_fence is not None:
-            continue
-        span_match = _SPAN_ANCHOR_RE.search(line)
-        if span_match is not None:
-            pending_spans.append(span_match.group(1))
-            continue
+        span_matches = [match.group(1) for match in _SPAN_ANCHOR_RE.finditer(line)]
+        if span_matches:
+            pending_spans.extend(span_matches)
+            if not _SPAN_ANCHOR_RE.sub("", line).strip():
+                continue
         heading_match = _HEADING_RE.match(line)
         if heading_match is not None:
             level = len(heading_match.group(1))
@@ -3353,26 +3371,18 @@ def _resolve_section_macro_lines(
     lines: Sequence[str],
     section: _MarkdownSection,
     macros: Sequence[str],
-) -> tuple[int, int]:
+) -> tuple[int, int, frozenset[str]]:
     blocks: list[tuple[int, int]] = []
     block_start: int | None = None
     in_fence: tuple[str, int] | None = None
 
     for line_number in range(section.start_line, section.end_line + 1):
         text = lines[line_number - 1]
-        fence_match = _FENCE_RE.match(text)
-        if fence_match is not None:
-            marker, trailing = fence_match.group(1), fence_match.group(2)
-            if in_fence is None:
-                in_fence = (marker[0], len(marker))
-                if block_start is None:
-                    block_start = line_number
-            elif (
-                marker[0] == in_fence[0]
-                and len(marker) >= in_fence[1]
-                and not trailing.strip()
-            ):
-                in_fence = None
+        is_fence, next_fence = _fence_transition(text, in_fence)
+        if is_fence:
+            if in_fence is None and block_start is None:
+                block_start = line_number
+            in_fence = next_fence
             continue
         if in_fence is not None:
             continue
@@ -3385,8 +3395,11 @@ def _resolve_section_macro_lines(
     if block_start is not None:
         blocks.append((block_start, section.end_line))
 
-    patterns = tuple(re.compile(rf"\b{re.escape(macro)}\b") for macro in macros)
+    patterns = tuple(
+        (macro, re.compile(rf"\b{re.escape(macro)}\b")) for macro in macros
+    )
     matched: list[tuple[int, int]] = []
+    matched_macros: set[str] = set()
     for start_line, end_line in blocks:
         if (
             start_line == section.start_line
@@ -3395,11 +3408,15 @@ def _resolve_section_macro_lines(
         ):
             continue
         block_text = "\n".join(lines[start_line - 1 : end_line])
-        if any(pattern.search(block_text) for pattern in patterns):
+        found_in_block = [
+            macro for macro, pattern in patterns if pattern.search(block_text)
+        ]
+        if found_in_block:
             matched.append((start_line, end_line))
+            matched_macros.update(found_in_block)
     if matched:
-        return matched[0][0], matched[-1][1]
-    return section.start_line, section.start_line
+        return matched[0][0], matched[-1][1], frozenset(matched_macros)
+    return section.start_line, section.start_line, frozenset()
 
 
 def _replace_source_refs(
@@ -3419,7 +3436,8 @@ def resolve_feature_flag_citations(
 
     Each ``ARM-software/acle`` source reference whose URL carries a section
     anchor and omits explicit line numbers is matched against ``acle.md``.
-    When ``strict`` is true, missing anchors raise ``FeatureFlagManifestError``.
+    When ``strict`` is true, missing anchors or macros omitted from all cited
+    ACLE sections raise ``FeatureFlagManifestError``.
     """
 
     lines = Path(acle_markdown_path).read_text(encoding="utf-8").splitlines()
@@ -3427,8 +3445,11 @@ def resolve_feature_flag_citations(
 
     resolved: list[FeatureFlagMapping] = []
     missing_anchors: list[str] = []
+    missing_macros: list[str] = []
     for mapping in mappings:
         replacements: dict[str, SourceRef] = {}
+        matched_macros: set[str] = set()
+        resolved_any_acle = False
         for source in mapping.sources:
             if (
                 source.repository != "ARM-software/acle"
@@ -3443,14 +3464,20 @@ def resolve_feature_flag_citations(
                 if strict:
                     missing_anchors.append(f"{mapping.key} (#{anchor})")
                 continue
-            start_line, end_line = _resolve_section_macro_lines(
+            resolved_any_acle = True
+            start_line, end_line, section_macros = _resolve_section_macro_lines(
                 lines, section, mapping.acle_macros
             )
+            matched_macros.update(section_macros)
             replacements[source.id] = replace(
                 source,
                 start_line=start_line,
                 end_line=end_line,
             )
+        if strict and resolved_any_acle:
+            uncovered = sorted(set(mapping.acle_macros) - matched_macros)
+            if uncovered:
+                missing_macros.append(f"{mapping.key} ({', '.join(uncovered)})")
         if not replacements:
             resolved.append(mapping)
             continue
@@ -3485,6 +3512,12 @@ def resolve_feature_flag_citations(
         details = ", ".join(sorted(missing_anchors))
         raise FeatureFlagManifestError(
             "feature-flag ACLE anchor(s) not found in pinned acle.md: " + details
+        )
+    if missing_macros:
+        details = ", ".join(sorted(missing_macros))
+        raise FeatureFlagManifestError(
+            "feature-flag ACLE macro(s) not found in cited acle.md section(s): "
+            + details
         )
     return tuple(resolved)
 
