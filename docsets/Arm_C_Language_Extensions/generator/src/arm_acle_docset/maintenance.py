@@ -502,6 +502,8 @@ def bump_pins(
             date=resolved_date,
             files=MappingProxyType(acle_files),
         )
+    elif acle_date is not None:
+        new_acle = replace(current.acle, date=acle_date)
 
     if llvm_version is not None and llvm_commit is not None and clang_tblgen is not None:
         resolved_tag = llvm_tag or f"llvmorg-{llvm_version}"
@@ -570,6 +572,8 @@ def bump_pins(
             arm_feature_registry=new_registry,
         ).to_json_dict()
     )
+    # Pre-validate metadata targets before mutating pins.json or LICENSES/*.
+    sync_metadata(root, updated, check=True)
     write_pins(updated, path=PINS_PATH if pins_path is None else pins_path)
 
     updated_licenses: list[Path] = []
