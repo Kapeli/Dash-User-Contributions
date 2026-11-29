@@ -229,6 +229,7 @@ change, trademark, and license notices distributed with this contribution.
 Please report missing entries, incorrect signatures or requirements, broken
 offline links, or source mismatches through this repository's issue tracker.
 
+For the full maintainer update workflow, see [MAINTAINING.md](MAINTAINING.md).
 To update upstream pins without editing individual files by hand:
 
 ```bash
