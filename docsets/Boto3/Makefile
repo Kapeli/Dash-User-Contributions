@@ -1,31 +1,37 @@
-.PHONY: all build fetch docs import archive update version
+.PHONY: all build fetch extract import archive update version upload clean
 
 all: fetch build version
-build: docs import archive update
+build: extract import archive update
 
-BOTO3_SRC ?= $(HOME)/src/boto3
+# Git repo containing a pre-built Sphinx HTML docs.tar.gz (stored via git LFS).
+# Set BOTO3_DOCS_REPO in your environment; only needed for the initial clone.
+DOCS_SRC ?= $(HOME)/src/boto3-docs
+WORK ?= /tmp/boto3-docs
+HTML = $(WORK)/boto3/latest
 DOCSET ?= $(shell pwd)
 
-fetch:
-	cd $(BOTO3_SRC) && \
-		git fetch
-	cd $(BOTO3_SRC) && \
-		git checkout "$$(cd $(BOTO3_SRC) && git tag | sort -V | tail -n1 )"
+# Read lazily from the extracted HTML so it's only evaluated after `extract`
+VERSION = $(shell sed -nE "s/.*VERSION: '([^']+)'.*/\1/p" $(HTML)/_static/documentation_options.js)
 
-docs:
-	cd $(BOTO3_SRC) && \
-		source .venv/bin/activate && \
-		pip install -U pip && \
-		pip install -U -r requirements-docs.txt && \
-		pip install -U . && \
-		cd docs && \
-			ulimit -n 512 && \
-			make html
+fetch:
+	if [ -d "$(DOCS_SRC)/.git" ]; then \
+		git -C "$(DOCS_SRC)" pull --ff-only; \
+	else \
+		test -n "$(BOTO3_DOCS_REPO)" || { echo "Set BOTO3_DOCS_REPO"; exit 1; }; \
+		git clone --depth 1 "$(BOTO3_DOCS_REPO)" "$(DOCS_SRC)"; \
+	fi
+	git -C "$(DOCS_SRC)" lfs pull
+
+extract:
+	rm -rf "$(WORK)"
+	mkdir -p "$(WORK)"
+	tar -xzf "$(DOCS_SRC)/docs.tar.gz" -C "$(WORK)"
+	test -f "$(HTML)/objects.inv"
+	@echo "Extracted boto3 docs version $(VERSION)"
 
 import:
 	rm -rf "$(HOME)/Library/Application Support/doc2dash/DocSets/boto3.docset"
-	cd $(BOTO3_SRC)/docs && \
-		doc2dash -A build/html --name boto3
+	doc2dash -A "$(HTML)" --name boto3
 
 archive:
 	rm -f /tmp/boto3.tgz
@@ -37,14 +43,17 @@ update:
 	if [[ -e boto3.tgz.txt ]]; then git rm boto3.tgz.txt; fi
 
 version:
-	VERSION=$(shell cd $(BOTO3_SRC) && git describe --tags) && \
-			jq '.version = "'$$VERSION'"' < docset.json > docset.json.tmp && \
-			mv docset.json.tmp docset.json && \
-			sed -E -i .bak "s/Boto3 Version: .+/Boto3 Version: $$VERSION/" README.md && \
-			rm -f README.md.bak
+	test -n "$(VERSION)"
+	jq '.version = "$(VERSION)"' < docset.json > docset.json.tmp && \
+		mv docset.json.tmp docset.json
+	sed -E -i .bak "s/Boto3 Version: .+/Boto3 Version: $(VERSION)/" README.md && \
+		rm -f README.md.bak
 
 upload:
-	VERSION=$(shell cd $(BOTO3_SRC) && git describe --tags) && \
-			aws s3 cp boto3.tgz s3://$(BOTO3_BUCKET)/$$VERSION/boto3.tgz && \
-			curl --fail --silent --head https://$(BOTO3_CF)/$$VERSION/boto3.tgz && \
-			echo https://$(BOTO3_CF)/$$VERSION/boto3.tgz
+	test -n "$(VERSION)"
+	aws s3 cp boto3.tgz s3://$(BOTO3_BUCKET)/$(VERSION)/boto3.tgz && \
+		curl --fail --silent --head https://$(BOTO3_CF)/$(VERSION)/boto3.tgz && \
+		echo https://$(BOTO3_CF)/$(VERSION)/boto3.tgz
+
+clean:
+	rm -rf "$(WORK)" /tmp/boto3.tgz

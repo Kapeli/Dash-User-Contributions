@@ -3,7 +3,7 @@ Boto3 Docset
 Boto3 is the Amazon Web Services (AWS) Software Development Kit (SDK) for Python, which allows Python developers to write software that makes use of services like Amazon S3 and Amazon EC2.
 http://boto3.readthedocs.io/en/latest/
 
-* Boto3 Version: 1.43.10
+* Boto3 Version: 1.44.23
 * Dash Docset: Updated by James Seward
 * Mastodon: @jamesoff@mastodon.jamesoff.net
 * Github: https://github.com/jamesoff
@@ -12,11 +12,11 @@ http://boto3.readthedocs.io/en/latest/
 
 How to generate this docset:
 
-* Clone the boto3 repo from here: https://github.com/boto/boto3
+**Automated build (from pre-built HTML)**
 
-**Automated build**
+The automated build uses a pre-built Sphinx HTML `docs.tar.gz`, stored via git LFS in a git repo, instead of building the docs locally. Requires `git-lfs`, `doc2dash` and `jq`.
 
-* Set `BOTO3_SRC` in your environment to the directory the boto3 repo is checked out to
+* Set `BOTO3_DOCS_REPO` to the git URL of the repo containing `docs.tar.gz` (only needed for the first clone), and optionally `DOCS_SRC` to where it should be cloned (default `~/src/boto3-docs`)
 * If you are uploading to an S3 bucket + CF distribution (to host for the PR), set `BOTO3_BUCKET` and `BOTO3_CF`, and arrange for suitable AWS credentials to be available
 * Fetch `master` from upstream and check out a new branch
 * `make all` will perform the entire build and update this file and the JSON specificiation with the new version numbers
