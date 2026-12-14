@@ -34,10 +34,13 @@ from types import MappingProxyType
 from typing import IO, Iterable, Iterator, Mapping, Sequence
 
 
-ACLE_REVISION = "74fa229b09d1c5af533a88e387e470c26494953f"
-LLVM_TAG = "llvmorg-23.1.6"
-LLVM_COMMIT = "5b10d2d74929eae78912771222c9855af97496f4"
-GCC_COMMIT = "fcfb06e236d4d1689a6caf8e5409b078262af481"
+from ..pins import (
+    ACLE_REVISION,
+    GCC_COMMIT,
+    LLVM_COMMIT,
+    LLVM_TAG,
+    PINS,
+)
 
 
 def _validate_relative_path(value: str, label: str) -> None:
@@ -247,131 +250,79 @@ def _raw_gcc_validation_artifact(
     )
 
 
-SOURCE_ARTIFACTS: tuple[SourceArtifact, ...] = (
-    _raw_acle_artifact(
-        "acle-main",
-        "main/acle.md",
-        "9a2e040630d99217265480923f3d10ec80d86b1a274ca4fe1357eafd0b83aee5",
-        kind=SourceKind.SPECIFICATION,
-    ),
-    _raw_acle_artifact(
-        "acle-advsimd",
-        "tools/intrinsic_db/advsimd.csv",
-        "58791696c0f15fcbedc9f3145da2cf1289ad31f04840f8313664628d291f45bf",
-        kind=SourceKind.CATALOG,
-    ),
-    _raw_acle_artifact(
+_ACLE_SOURCE_SPECS: tuple[tuple[str, str, SourceKind], ...] = (
+    ("acle-main", "main/acle.md", SourceKind.SPECIFICATION),
+    ("acle-advsimd", "tools/intrinsic_db/advsimd.csv", SourceKind.CATALOG),
+    (
         "acle-advsimd-classification",
         "tools/intrinsic_db/advsimd_classification.csv",
-        "ee277f88dd59c95ac2ecf00868dadbf0155f918097f05d6960bd1bb43939bc27",
-        kind=SourceKind.CATALOG,
+        SourceKind.CATALOG,
     ),
-    _raw_acle_artifact(
-        "acle-mve",
-        "tools/intrinsic_db/mve.csv",
-        "9562e3893d2bfe70af0ea082f35f837698f27bd2e778123fdde0f2c194ec29a9",
-        kind=SourceKind.CATALOG,
-    ),
-    _raw_acle_artifact(
+    ("acle-mve", "tools/intrinsic_db/mve.csv", SourceKind.CATALOG),
+    (
         "acle-mve-classification",
         "tools/intrinsic_db/mve_classification.csv",
-        "3cedaddc5fa0fb575cd4b15bad5769b4136408aecdf8d17e976aad39b3e0dd7f",
-        kind=SourceKind.CATALOG,
-    ),
-    _raw_llvm_tablegen_artifact(
-        "arm_immcheck_incl.td",
-        "e9d8ac9d002b086ed38d9ad02843697cb8db29f310ae6f42e1fcde3b376ee8f4",
-    ),
-    _raw_llvm_tablegen_artifact(
-        "arm_neon.td",
-        "9003a4a0d80ef39dd618eca877c51e8759d9a373d363a7af53e3cbf158cee771",
-    ),
-    _raw_llvm_tablegen_artifact(
-        "arm_neon_incl.td",
-        "4e353a31b57e35a5126fd793374630b9f28a41a1980747d875c94604e7129034",
-    ),
-    _raw_llvm_tablegen_artifact(
-        "arm_bf16.td",
-        "251e191752ba629e704b5633e287d67e51dd1659185540e615f282ccb23defaa",
-    ),
-    _raw_llvm_tablegen_artifact(
-        "arm_mve.td",
-        "4bd80806e6edbc0c8ee24dd7eef07fb664bed153fa0f06e9ce7bf15a572aca99",
-    ),
-    _raw_llvm_tablegen_artifact(
-        "arm_mve_defs.td",
-        "e70efc2d815c754005a1a033c91dd8107b457fb1561761ef248598440c43e9f7",
-    ),
-    _raw_llvm_tablegen_artifact(
-        "arm_sve.td",
-        "19605d7dcdd26a4983bdeef87cbfb0aafe1b9cee9c5634247f15ec6d8fe9dcda",
-    ),
-    _raw_llvm_tablegen_artifact(
-        "arm_sme.td",
-        "647c4d10d0780daf93e0dbfe20b8566c66702050530020d0a73c698a2cc31f39",
-    ),
-    _raw_llvm_tablegen_artifact(
-        "arm_sve_sme_incl.td",
-        "18f8c06367cd7a797ad6cc695fa7dc29dd73e86617e5780d72db49877276a8e3",
-    ),
-    _raw_llvm_resource_header_artifact(
-        "arm_acle.h",
-        "457519d23996fc9daaed25e22341f7a3e8163162931645ce4e42e6437b767201",
-    ),
-    _raw_llvm_resource_header_artifact(
-        "arm_cmse.h",
-        "75b8a5a66726f8c4e8fc329b7b98b21977e2033ce2c95f362d624d0cc6d8a773",
-    ),
-    _raw_gcc_validation_artifact(
-        "gcc-neon-vaddh-f16",
-        "gcc/testsuite/gcc.target/aarch64/advsimd-intrinsics/vaddh_f16_1.c",
-        "8269153dab7cc892b4ff11f077ca42c657c25946a909a770d5699cd4fdd8453b",
-    ),
-    _raw_gcc_validation_artifact(
-        "gcc-mve-vaddq-s32",
-        "gcc/testsuite/gcc.target/arm/mve/intrinsics/vaddq_s32.c",
-        "33e49ed0dae80d12dcc761eac89f00fbd6c8dc762e509bc1f3b3aa29d5b6a608",
-    ),
-    _raw_gcc_validation_artifact(
-        "gcc-sve-add-s32",
-        "gcc/testsuite/gcc.target/aarch64/sve/acle/asm/add_s32.c",
-        "d60b623487495c2e7432f02d26b3f8571748c0b9e439c8c59dc803be6c51b54e",
-    ),
-    _raw_gcc_validation_artifact(
-        "gcc-sme-mopa-za32",
-        "gcc/testsuite/gcc.target/aarch64/sme/acle-asm/mopa_za32.c",
-        "47466a41da1ccc92df2b1f8e3f15f92b3e69cee7d7d288dba25d4616d3f639b2",
+        SourceKind.CATALOG,
     ),
 )
 
-# clang-tblgen 23.1.6 deterministically produces these declaration inputs from
+_GCC_VALIDATION_SPECS: tuple[tuple[str, str], ...] = (
+    (
+        "gcc-neon-vaddh-f16",
+        "gcc/testsuite/gcc.target/aarch64/advsimd-intrinsics/vaddh_f16_1.c",
+    ),
+    (
+        "gcc-mve-vaddq-s32",
+        "gcc/testsuite/gcc.target/arm/mve/intrinsics/vaddq_s32.c",
+    ),
+    (
+        "gcc-sve-add-s32",
+        "gcc/testsuite/gcc.target/aarch64/sve/acle/asm/add_s32.c",
+    ),
+    (
+        "gcc-sme-mopa-za32",
+        "gcc/testsuite/gcc.target/aarch64/sme/acle-asm/mopa_za32.c",
+    ),
+)
+
+
+SOURCE_ARTIFACTS: tuple[SourceArtifact, ...] = (
+    *(
+        _raw_acle_artifact(
+            source_id,
+            upstream_path,
+            PINS.acle.files[upstream_path],
+            kind=kind,
+        )
+        for source_id, upstream_path, kind in _ACLE_SOURCE_SPECS
+    ),
+    *(
+        _raw_llvm_tablegen_artifact(filename, sha256)
+        for filename, sha256 in PINS.llvm.tablegen_files.items()
+    ),
+    *(
+        _raw_llvm_resource_header_artifact(filename, sha256)
+        for filename, sha256 in PINS.llvm.resource_headers.items()
+    ),
+    *(
+        _raw_gcc_validation_artifact(
+            source_id,
+            upstream_path,
+            PINS.gcc.validation_files[upstream_path],
+        )
+        for source_id, upstream_path in _GCC_VALIDATION_SPECS
+    ),
+)
+
+# Pinned clang-tblgen deterministically produces these declaration inputs from
 # the pinned TableGen artifacts above. They are verified before any adapter is
 # allowed to consume the generated include directory.
-LLVM_GENERATED_HEADERS: tuple[SourceMember, ...] = (
+LLVM_GENERATED_HEADERS: tuple[SourceMember, ...] = tuple(
     SourceMember(
-        local_path="llvm/generated/include/arm_sve.h",
-        sha256="fa3563bb88e2e500b5542fec8d46f790bd16c85b29769e684aff5ea79f7ad411",
-    ),
-    SourceMember(
-        local_path="llvm/generated/include/arm_sme.h",
-        sha256="0f81e716fb6f3a15566c100b5ab92853d8f45c5a061634ec743156c2afcea53e",
-    ),
-    SourceMember(
-        local_path="llvm/generated/include/arm_mve.h",
-        sha256="8e6fa1bb91c0e5403e6f6152380b4ff318833028b0d4e9c91911e4dd107bd762",
-    ),
-    SourceMember(
-        local_path="llvm/generated/include/arm_neon.h",
-        sha256="4a2ea7589accb7524eef74e9991c692d5c15059239781076b26ae230a358f20e",
-    ),
-    SourceMember(
-        local_path="llvm/generated/include/arm_vector_types.h",
-        sha256="6fe5730cbf5b4760620d643e5b44c9abbb13969b168dd7733252158503003034",
-    ),
-    SourceMember(
-        local_path="llvm/generated/include/arm_bf16.h",
-        sha256="87f7bc1cb7aa53a85347bd4e1855cccd45599408bb106e66515519c1033a6a3d",
-    ),
+        local_path=f"llvm/generated/include/{filename}",
+        sha256=sha256,
+    )
+    for filename, sha256 in PINS.llvm.generated_headers.items()
 )
 
 

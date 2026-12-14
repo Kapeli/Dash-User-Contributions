@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, cast
 
+from .maintenance import bump_pins, sync_metadata
 from .package import (
     ARCHIVE_NAME,
     DOCSET_BUNDLE_NAME,
@@ -24,10 +25,12 @@ from .package import (
     LLVMToolIdentity,
     build_inputs_sha256,
     package_docset,
-    require_pinned_build_runtime,
+    require_supported_build_runtime,
     source_manifest_sha256,
     verify_docset,
 )
+from .pins import LLVM_VERSION
+from .sources.feature_flags import validate_feature_flag_citations
 from .sources.manifest import (
     ACLE_REVISION,
     LLVM_COMMIT,
@@ -42,7 +45,11 @@ from .sources.manifest import (
 
 CONTRIBUTION_DIRECTORY = Path(__file__).resolve().parents[3]
 DEFAULT_CACHE_DIRECTORY = Path.home() / ".arm-acle-docset-cache"
-CLANG_TBLGEN_VERSION = "23.1.6"
+CLANG_TBLGEN_VERSION = LLVM_VERSION
+_HOST_SPECIFIC_LLVM_VERSION_LINE_RE = re.compile(
+    r"^\s*(?:Default target|Host CPU):.*$",
+    re.IGNORECASE,
+)
 GENERATED_HEADER_SHA256: Mapping[str, str] = {
     Path(member.local_path).name: member.sha256 for member in LLVM_GENERATED_HEADERS
 }
@@ -88,17 +95,17 @@ def build_parser() -> argparse.ArgumentParser:
     build_parser_.add_argument(
         "--clang-tblgen",
         type=Path,
-        help="path to clang-tblgen 23.1.6 (default: PATH lookup)",
+        help=f"path to clang-tblgen {LLVM_VERSION} (default: PATH lookup)",
     )
     build_parser_.add_argument(
         "--llvm-mca",
         type=Path,
-        help="path to llvm-mca 23.1.6 (default: PATH lookup)",
+        help=f"path to llvm-mca {LLVM_VERSION} (default: PATH lookup)",
     )
     build_parser_.add_argument(
         "--llvm-mc",
         type=Path,
-        help="path to llvm-mc 23.1.6 (default: sibling of llvm-mca)",
+        help=f"path to llvm-mc {LLVM_VERSION} (default: sibling of llvm-mca)",
     )
     build_parser_.add_argument(
         "--performance-profile",
@@ -139,6 +146,48 @@ def build_parser() -> argparse.ArgumentParser:
             "without a release archive"
         ),
     )
+
+    sync_parser = subparsers.add_parser(
+        "sync",
+        help="sync or verify docset.json, NOTICE.md, LICENSES/README.md, and README.md from pins.json",
+    )
+    sync_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="fail if any derived metadata file is out of sync with pins.json",
+    )
+
+    bump_parser = subparsers.add_parser(
+        "bump",
+        help="update upstream revisions/hashes in pins.json, sync metadata, and validate ACLE anchors",
+    )
+    bump_parser.add_argument("--acle-revision", help="new Arm ACLE 40-char commit SHA")
+    bump_parser.add_argument("--acle-date", help="Arm ACLE commit date (YYYY-MM-DD)")
+    bump_parser.add_argument("--llvm-version", help="new LLVM version (e.g. 23.1.7)")
+    bump_parser.add_argument("--llvm-commit", help="new LLVM 40-char commit SHA")
+    bump_parser.add_argument("--llvm-tag", help="new LLVM tag (default: llvmorg-<version>)")
+    bump_parser.add_argument(
+        "--clang-tblgen",
+        type=Path,
+        help="path to matching clang-tblgen binary when bumping LLVM",
+    )
+    bump_parser.add_argument("--gcc-manual-version", help="new GCC manual version")
+    bump_parser.add_argument(
+        "--gcc-validation-commit", help="new GCC validation 40-char commit SHA"
+    )
+    bump_parser.add_argument("--arm-registry-id", help="new Arm feature registry document ID")
+    bump_parser.add_argument("--arm-registry-version", help="new Arm feature registry version")
+    bump_parser.add_argument("--arm-registry-issue", help="new Arm feature registry issue")
+    bump_parser.add_argument("--arm-registry-date", help="new Arm feature registry ISO date")
+    bump_parser.add_argument(
+        "--arm-registry-date-display",
+        help="new Arm feature registry display date (e.g. 28 September 2026)",
+    )
+    bump_parser.add_argument(
+        "--arm-registry-copyright-years",
+        help="new Arm feature registry copyright year span",
+    )
+    bump_parser.add_argument("--arm-registry-url", help="new Arm feature registry HTTPS URL")
     return parser
 
 
@@ -197,6 +246,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _build_command(args)
         if args.command == "verify":
             return _verify_command(args)
+        if args.command == "sync":
+            return _sync_command(args)
+        if args.command == "bump":
+            return _bump_command(args)
     except (ManifestError, OSError, RuntimeError, ValueError) as error:
         message = " ".join(str(error).splitlines()) or error.__class__.__name__
         print(f"error: {message}", file=sys.stderr)
@@ -235,7 +288,7 @@ def _build_command(args: argparse.Namespace) -> int:
         if args.source_dir is not None
         else None
     )
-    build_runtime = require_pinned_build_runtime()
+    build_runtime = require_supported_build_runtime()
     build_inputs_digest = build_inputs_sha256()
     clang_tblgen = _resolve_clang_tblgen(args.clang_tblgen)
     llvm_mca = _resolve_llvm_tool(args.llvm_mca, "llvm-mca")
@@ -422,6 +475,15 @@ def _verify_command(args: argparse.Namespace) -> int:
     output_dir = Path(args.output_dir)
     docset = output_dir / DOCSET_BUNDLE_NAME
     archive = output_dir / ARCHIVE_NAME
+    drifted = sync_metadata(CONTRIBUTION_DIRECTORY, check=True)
+    if drifted:
+        names = ", ".join(
+            path.relative_to(CONTRIBUTION_DIRECTORY).as_posix() for path in drifted
+        )
+        raise ValueError(
+            f"contribution metadata is out of sync with pins.json ({names}); "
+            "run `generate_docset.py sync`"
+        )
     verify_docset(
         docset,
         archive_path=archive if archive.exists() or archive.is_symlink() else None,
@@ -436,9 +498,64 @@ def _verify_command(args: argparse.Namespace) -> int:
             DEFAULT_CACHE_DIRECTORY,
             source_dir=source_dir,
             offline=True,
-        ):
-            pass
+        ) as source_paths:
+            validate_feature_flag_citations(source_paths["acle/main/acle.md"])
     print(f"Verified {docset}")
+    return 0
+
+
+def _sync_command(args: argparse.Namespace) -> int:
+    drifted = sync_metadata(CONTRIBUTION_DIRECTORY, check=args.check)
+    if args.check:
+        if drifted:
+            names = ", ".join(
+                path.relative_to(CONTRIBUTION_DIRECTORY).as_posix() for path in drifted
+            )
+            raise ValueError(
+                f"metadata files out of sync with pins.json: {names}"
+            )
+        print("All metadata files are in sync with pins.json")
+        return 0
+    if drifted:
+        names = ", ".join(
+            path.relative_to(CONTRIBUTION_DIRECTORY).as_posix() for path in drifted
+        )
+        print(f"Updated from pins.json: {names}")
+    else:
+        print("All metadata files are already in sync with pins.json")
+    return 0
+
+
+def _bump_command(args: argparse.Namespace) -> int:
+    updated, synced = bump_pins(
+        CONTRIBUTION_DIRECTORY,
+        acle_revision=args.acle_revision,
+        acle_date=args.acle_date,
+        llvm_version=args.llvm_version,
+        llvm_commit=args.llvm_commit,
+        llvm_tag=args.llvm_tag,
+        clang_tblgen=args.clang_tblgen,
+        gcc_manual_version=args.gcc_manual_version,
+        gcc_validation_commit=args.gcc_validation_commit,
+        arm_registry_id=args.arm_registry_id,
+        arm_registry_version=args.arm_registry_version,
+        arm_registry_issue=args.arm_registry_issue,
+        arm_registry_date=args.arm_registry_date,
+        arm_registry_date_display=args.arm_registry_date_display,
+        arm_registry_copyright_years=args.arm_registry_copyright_years,
+        arm_registry_url=args.arm_registry_url,
+    )
+    summary = {
+        "acle_revision": updated.acle.revision,
+        "arm_feature_registry": updated.arm_feature_registry.document_id,
+        "gcc_manual_version": updated.gcc.manual_version,
+        "gcc_validation_commit": updated.gcc.validation_commit,
+        "llvm_tag": updated.llvm.tag,
+        "synced_files": [
+            path.relative_to(CONTRIBUTION_DIRECTORY).as_posix() for path in synced
+        ],
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
 
 
@@ -530,7 +647,7 @@ def _resolve_clang_tblgen(value: Path | None) -> Path:
     discovered = shutil.which("clang-tblgen")
     if discovered is None:
         raise RuntimeError(
-            "clang-tblgen 23.1.6 was not found; pass --clang-tblgen with an exact tool path"
+            f"clang-tblgen {LLVM_VERSION} was not found; pass --clang-tblgen with an exact tool path"
         )
     return Path(discovered).resolve()
 
@@ -544,7 +661,7 @@ def _resolve_llvm_tool(value: Path | None, name: str) -> Path:
     discovered = shutil.which(name)
     if discovered is None:
         raise RuntimeError(
-            f"{name} 23.1.6 was not found; pass --{name} with an exact tool path"
+            f"{name} {LLVM_VERSION} was not found; pass --{name} with an exact tool path"
         )
     return Path(discovered).resolve()
 
@@ -589,6 +706,16 @@ def _llvm_tool_version(tool: Path, name: str) -> str:
     return version
 
 
+def _normalize_llvm_version_stream(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    filtered = [
+        line
+        for line in normalized.split("\n")
+        if _HOST_SPECIFIC_LLVM_VERSION_LINE_RE.match(line) is None
+    ]
+    return "\n".join(filtered)
+
+
 def _llvm_version_probe(tool: Path, name: str) -> tuple[str, str]:
     try:
         completed = subprocess.run(
@@ -600,8 +727,8 @@ def _llvm_version_probe(tool: Path, name: str) -> tuple[str, str]:
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"cannot execute {name} --version: {error}") from error
-    normalized_stdout = completed.stdout.replace("\r\n", "\n").replace("\r", "\n")
-    normalized_stderr = completed.stderr.replace("\r\n", "\n").replace("\r", "\n")
+    normalized_stdout = _normalize_llvm_version_stream(completed.stdout)
+    normalized_stderr = _normalize_llvm_version_stream(completed.stderr)
     normalized_output = (
         b"stdout\x00"
         + normalized_stdout.encode("utf-8")

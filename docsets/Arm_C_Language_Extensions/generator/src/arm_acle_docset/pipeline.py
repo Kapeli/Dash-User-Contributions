@@ -56,6 +56,7 @@ from .sources.feature_flags import (
     DEFAULT_FEATURE_FLAG_MANIFEST,
     FeatureFlagMapping,
     index_feature_flags_by_macro,
+    resolve_feature_flag_citations,
 )
 from .sources.llvm import (
     LLVMCallable,
@@ -226,6 +227,11 @@ def build_catalog(
 
     selected_features = (
         DEFAULT_FEATURE_FLAG_MANIFEST if feature_db is None else tuple(feature_db)
+    )
+    selected_features = resolve_feature_flag_citations(
+        selected_features,
+        source_paths["acle/main/acle.md"],
+        strict=llvm_expected_hashes is not None,
     )
     sve_tablegen = source_paths.get("llvm/td/arm_sve.td")
     target_guards = (
@@ -3407,7 +3413,7 @@ def _neon_feature_rule(callable_: ConcreteCallable) -> _NeonFeatureRule:
     elif section == _NEON_SECTION_I8MM:
         macros.add("__ARM_FEATURE_MATMUL_INT8")
     elif section == _NEON_SECTION_BF16:
-        # LLVM 23.1.6 deliberately marks these representation-only helpers as
+        # Pinned LLVM deliberately marks these representation-only helpers as
         # `target("neon")`: they shuffle, duplicate, split, or bit-cast bf16
         # values and do not issue an Arm BF16 instruction.  The source section
         # is broader than the individual compiler availability, so keep its
