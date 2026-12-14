@@ -28,30 +28,25 @@ jobs:
           wget https://kapeli.com/feeds/zzz/docsetcontrib.tgz; tar -xzf docsetcontrib.tgz;
           ./docsetcontrib --verify | tee output.txt;
           passOrFail=$([ ${PIPESTATUS[0]} == 0  ] && echo "**PASS** 🟢" || echo "**FAIL** 🔴");
-          result="$(cat output.txt)";
-          result="${result//'%'/%25}";
-          result="${result//$'\n'/%0A}";
-          result="${result//$'\r'/%0D}";
-          echo "::set-output name=result_code::$result";
-          echo "::set-output name=passOrFail_code::$passOrFail";
+          delimiter="EOF_$(openssl rand -hex 16)";
+          {
+              echo "passOrFail_code=$passOrFail";
+              echo "result_code<<$delimiter";
+              printf '%s\n' "$(cat output.txt)";
+              echo "$delimiter";
+          } >> "$GITHUB_OUTPUT";
           
      - name: Auto Comment
        uses: wow-actions/auto-comment@v1
        with:
          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-         pullRequestOpened: >
+         pullRequestOpened: &comment >
             Test result: ${{ steps.docset_verify.outputs.passOrFail_code }}
-            
+
             ```
-            
+
             ${{ steps.docset_verify.outputs.result_code }}
-            
+
             ```
-         pullRequestSynchronize: >
-            Test result: ${{ steps.docset_verify.outputs.passOrFail_code }}
-            
-            ```
-            
-            ${{ steps.docset_verify.outputs.result_code }}
-            
-            ```
+         pullRequestSynchronize: *comment
+         pullRequestReopened: *comment
